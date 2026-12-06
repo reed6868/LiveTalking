@@ -21,8 +21,7 @@ from utils.logger import logger
 #     return random.randint(10 ** (n - 1), 10 ** n - 1)
 
 
-from server.session_manager import session_manager
-from server.session_manager import MaxSessionError
+from server.session_manager import DuplicateSessionError, MaxSessionError, session_manager
 
 class RTCManager:
     """
@@ -86,7 +85,7 @@ class RTCManager:
 
         try:
             sessionid = await session_manager.create_session(params)
-        except MaxSessionError as e:
+        except (MaxSessionError, DuplicateSessionError) as e:
             logger.warning("Rejecting offer: %s", e)
             return web.Response(
                 content_type="application/json",
@@ -158,7 +157,7 @@ class RTCManager:
 
         try:
             sessionid = await session_manager.create_session(params, sessionid=client_sid)
-        except MaxSessionError as e:
+        except (MaxSessionError, DuplicateSessionError) as e:
             logger.warning("Rejecting whep: %s", e)
             return web.Response(
                 status=503,

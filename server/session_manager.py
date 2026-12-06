@@ -4,6 +4,7 @@
 
 import asyncio
 import uuid
+from enum import Enum, auto
 from typing import Dict, Optional
 from utils.logger import logger
 from avatars.base_avatar import BaseAvatar
@@ -12,6 +13,15 @@ from avatars.base_avatar import BaseAvatar
 class MaxSessionError(Exception):
     """会话数达到上限时抛出"""
     pass
+
+class DuplicateSessionError(ValueError):
+    """The session ID already belongs to a session or a reservation."""
+
+
+class _Reservation(Enum):
+    BUILDING = auto()
+    DISCARDED = auto()
+
 
 def _rand_session_id() -> str:
     """生成 UUID session ID"""
@@ -32,7 +42,7 @@ class SessionManager:
 
     def __init__(self):
         if not hasattr(self, "initialized"):
-            self.sessions: Dict[str, BaseAvatar] = {}
+            self.sessions: Dict[str, BaseAvatar | _Reservation] = {}
             self.build_session_fn = None
             self.max_session = 1   # default, override via set_max_session()
             self.initialized = True
@@ -47,12 +57,21 @@ class SessionManager:
         
     def get_session(self, sessionid: str) -> Optional[BaseAvatar]:
         """获取已存活的会话"""
-        return self.sessions.get(sessionid)
+        session = self.sessions.get(sessionid)
+        return None if isinstance(session, _Reservation) else session
 
     def has_session(self, sessionid: str) -> bool:
         """检查会话是否存在"""
-        return sessionid in self.sessions and self.sessions[sessionid] is not None
-        
+        return self.get_session(sessionid) is not None
+
+    def _check_admission(self, sessionid: str):
+        if sessionid in self.sessions:
+            raise DuplicateSessionError(f"Session {sessionid} already exists")
+        if len(self.sessions) >= self.max_session:
+            raise MaxSessionError(
+                f"Maximum session limit reached ({len(self.sessions)}/{self.max_session})"
+            )
+
     async def create_session(self, params: dict, sessionid: str = None) -> str:
         """
         在异步环境中创建一个新会话
@@ -64,39 +83,65 @@ class SessionManager:
         if sessionid is None:
             sessionid = _rand_session_id()
             
-        # 检查是否达到最大会话数
-        active_count = sum(1 for s in self.sessions.values() if s is not None)
-        if active_count >= self.max_session:
-            raise MaxSessionError(
-                f"Maximum session limit reached ({active_count}/{self.max_session})"
+        self._check_admission(sessionid)
+        logger.info('Creating sessionid=%s, current session num=%d', sessionid, len(self.sessions))
+        self.sessions[sessionid] = _Reservation.BUILDING
+        try:
+            build = asyncio.get_running_loop().run_in_executor(
+                None, self.build_session_fn, sessionid, params
             )
+        except BaseException:
+            del self.sessions[sessionid]
+            raise
 
-        logger.info('Creating sessionid=%s, current session num=%d', sessionid, active_count)
-        # 预先占位防止重复
-        self.sessions[sessionid] = None
+        try:
+            avatar_session = await asyncio.shield(build)
+        except asyncio.CancelledError:
+            self.remove_session(sessionid)
+            build.add_done_callback(lambda done: self._discard_build(sessionid, done))
+            raise
+        except BaseException:
+            del self.sessions[sessionid]
+            raise
 
-        # 在线程池中构建 session（加载模型非常耗时）
-        avatar_session = await asyncio.get_event_loop().run_in_executor(
-            None, self.build_session_fn, sessionid, params
-        )
+        if self.sessions[sessionid] is _Reservation.DISCARDED:
+            self._discard_build(sessionid, build)
+            raise asyncio.CancelledError
         self.sessions[sessionid] = avatar_session
         return sessionid
-        
+
+    def _discard_build(self, sessionid: str, build: asyncio.Future):
+        try:
+            if not build.cancelled() and build.exception() is None:
+                self._cleanup_session(sessionid, build.result())
+        finally:
+            del self.sessions[sessionid]
+
     def add_session(self, sessionid: str, avatar_session: BaseAvatar):
         """同步添加静态或外部管理的会话（供非服务端入口调用）"""
+        self._check_admission(sessionid)
         self.sessions[sessionid] = avatar_session
-        
+
     def remove_session(self, sessionid: str):
         """销毁会话资源：置位 quit_event，级联停掉 render/推理/合帧/TTS 线程"""
-        if sessionid in self.sessions:
-            logger.info(f"Removing session {sessionid}")
-            avatar_session = self.sessions.pop(sessionid, None)
+        if sessionid not in self.sessions:
+            return
+        logger.info('Removing session %s', sessionid)
+        if isinstance(self.sessions[sessionid], _Reservation):
+            self.sessions[sessionid] = _Reservation.DISCARDED
+            return
+        self._cleanup_session(sessionid, self.sessions.pop(sessionid))
+
+    def _cleanup_session(self, sessionid: str, avatar_session: BaseAvatar):
+        try:
             try:
-                if avatar_session is not None and getattr(avatar_session, 'quit_event', None) is not None:
-                    avatar_session.flush_talk()
-                    avatar_session.quit_event.set()
-            except Exception:
-                logger.exception(f"session {sessionid} cleanup error")
+                avatar_session.flush_talk()
+            finally:
+                quit_event = getattr(avatar_session, 'quit_event', None)
+                if quit_event is not None:
+                    quit_event.set()
+        except Exception:
+            logger.exception('session %s cleanup error', sessionid)
 
 # 单例抛出
 session_manager = SessionManager()
