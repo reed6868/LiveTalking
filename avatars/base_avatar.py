@@ -104,6 +104,8 @@ class BaseAvatar:
 
         self.batch_size = opt.batch_size
         self.res_frame_queue = Queue(self.batch_size*2)
+        self.sent_frames = 0  # written only by process_frames
+        self.infer_time = 0.0  # written only by inference
         self.render_event = Event()
 
         _tts_modules = {
@@ -454,7 +456,8 @@ class BaseAvatar:
             else:
                 t = time.perf_counter()
                 pred = self.inference_batch(selections, audiofeat_batch)
-                counttime += (time.perf_counter() - t)
+                self.infer_time = time.perf_counter() - t
+                counttime += self.infer_time
                 count += self.batch_size
                 if count >= 100:
                     logger.info(f"------actual avg infer fps:{count/counttime:.4f}")
@@ -549,7 +552,8 @@ class BaseAvatar:
                 # 使用统一输出接口推送音频帧
                 self.output.push_audio_frame(frame, audio_frame.userdata)
                 self.record_audio_data(frame)
-                
+            self.sent_frames += 1
+
             # if self.opt.transport == 'virtualcam' and hasattr(self.output, '_cam') and self.output._cam:
             #     self.output._cam.sleep_until_next_frame()
 
@@ -574,9 +578,17 @@ class BaseAvatar:
         totaltime=0
         _starttime=time.perf_counter()
         _totalframe=0
+        generated = 0
         while not quit_event.is_set(): 
             t = time.perf_counter()
+            # Make silence just in time: silence queued ahead of the output delays the next sentence.
+            # Keep enough ahead to cover a speech batch's inference, so speech never starts late.
+            ahead = generated - self.sent_frames + self.output.get_buffer_size()
+            if self.asr.queue.empty() and ahead > self.batch_size // 2 + 1 + self.infer_time * self.opt.fps:
+                quit_event.wait(0.005)
+                continue
             self.asr.run_step()
+            generated += self.batch_size
 
             buffer_size = self.output.get_buffer_size() if hasattr(self.output, 'get_buffer_size') else 0
             if buffer_size >= 5:

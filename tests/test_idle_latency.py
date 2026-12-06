@@ -1,0 +1,154 @@
+import asyncio
+import random
+import sys
+import time
+import unittest
+from threading import Event, Thread
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import numpy as np
+
+from avatars.audio_features.base_asr import BaseASR
+from avatars.base_avatar import AvatarAssets, BaseAvatar
+from server.webrtc import VIDEO_PTIME, HumanPlayer
+from utils.image import mirror_index
+from utils.logger import logger
+
+
+class FakeASR(BaseASR):
+    def run_step(self):
+        for _ in range(self.batch_size * 2):
+            self.output_queue.put(self.get_audio_frame())
+        self.feat_queue.put([None] * self.batch_size)
+
+
+def fake_session(asr, batch_size, infer_s, l=10, r=10):
+    opt = SimpleNamespace(fps=25, batch_size=batch_size, l=l, r=r, sessionid='latency',
+                          tts='edgetts', transport='webrtc', REF_FILE=None)
+    frames = [np.full((32, 32, 3), i, dtype=np.uint8) for i in range(5)]
+    avatar = BaseAvatar(opt, AvatarAssets(frames, frames, [(0, 0, 1, 1)] * 5))
+    avatar.asr = asr(opt, avatar)
+    avatar.asr.warm_up()
+
+    def inference_batch(selections, features):
+        time.sleep(infer_s)
+        return [selection.assets.frames[selection.index] for selection in selections]
+
+    avatar.inference_batch = inference_batch
+    avatar.paste_back_frame = lambda frame, selection: frame.copy()
+    avatar.infer_time = infer_s  # as measured on an earlier sentence
+    return avatar
+
+
+async def first_speech_latency(avatar, idle_s, send, video=None):
+    """Seconds from send() to the first non-silent audio frame returned by the WebRTC track,
+    and the longest a video frame was held past its slot in between."""
+    player = HumanPlayer(avatar)
+    player._start = lambda track: None
+    quit_event = Event()
+    # Not joined here, which would wait out the pipeline's 1 s queue timeouts; the interpreter joins at exit.
+    Thread(target=avatar.render, args=(quit_event,)).start()
+    sent = asyncio.Event()
+    t0 = 0.0
+    held = 0.0
+
+    async def pull_video():
+        nonlocal held
+        while True:
+            frame = await player.video.recv()
+            track = player.video
+            if sent.is_set():
+                held = max(held, time.time() - track._start - track.current_frame_count * VIDEO_PTIME)
+            if video is not None:
+                video.append(int(frame.to_ndarray(format='bgr24')[0, 0, 0]))
+
+    async def first_speech():
+        while not (await player.audio.recv()).to_ndarray().any() or not sent.is_set():
+            pass
+        return time.perf_counter() - t0
+
+    video_task = asyncio.create_task(pull_video())
+    audio = asyncio.create_task(first_speech())
+    try:
+        await asyncio.sleep(idle_s)
+        t0 = time.perf_counter()
+        await send()
+        sent.set()
+        return await asyncio.wait_for(audio, 10), held
+    finally:
+        video_task.cancel()
+        audio.cancel()
+        quit_event.set()
+        player.video.stop()
+        player.audio.stop()
+
+
+class IdleLatencyTest(unittest.IsolatedAsyncioTestCase):
+    async def test_first_speech_waits_at_most_one_batch_after_idle(self):
+        rng = random.Random(51)
+        cases = [dict(batch_size=batch_size, r=rng.choice((0, 2, 4)), infer_s=rng.uniform(0, .8) * batch_size * .04,
+                      idle_s=rng.uniform(0, .3), length=rng.randint(1, 30))
+                 for batch_size in (rng.randint(1, 4) for _ in range(8))]
+
+        async def check(case, avatar):
+            async def send():
+                for _ in range(case['length']):
+                    avatar.put_audio_frame(np.full(avatar.chunk, .5, dtype=np.float32), {})
+
+            video = []
+            latency, _ = await first_speech_latency(avatar, case['idle_s'], send, video)
+            # The feature window's right context (r audio frames) delays audio by design.
+            bound = case['batch_size'] * .04 + case['infer_s'] + case['r'] * .02 + .1
+            self.assertLess(latency, bound, case)
+            self.assertEqual(video, [mirror_index(5, i) for i in range(len(video))], case)
+
+        with patch.object(logger, 'info'):
+            avatars = await asyncio.gather(*(asyncio.to_thread(
+                fake_session, FakeASR, case['batch_size'], case['infer_s'], 0, case['r']) for case in cases))
+            await asyncio.gather(*map(check, cases, avatars))
+
+
+async def bench(model, trials=5, idle_s=10.0):
+    from aiohttp.test_utils import TestClient, TestServer
+    from aiohttp import web
+    from server.routes import session_manager, setup_routes
+
+    if model == 'musetalk':
+        from avatars.audio_features.whisper import WhisperASR
+        processor = SimpleNamespace(audio2feat=lambda pcm: np.zeros((len(pcm) // 320, 384), np.float32))
+        asr, infer_s = (lambda opt, parent: WhisperASR(opt, parent, processor)), 0.4
+    else:
+        from avatars.audio_features.mel import MelASR
+        asr, infer_s = MelASR, 0.15
+    app = web.Application()
+    setup_routes(app)
+    rng = random.Random(7)
+    results, holds = [], []
+    async with TestClient(TestServer(app)) as client:
+        for trial in range(trials):
+            avatar = fake_session(asr, 16, infer_s)
+            pcm = np.full(16000, 1000, dtype='<i2').tobytes()
+
+            async def send():
+                await ws.send_json(dict(type='begin', id=trial, text='hello', action=None))
+                for i in range(0, len(pcm), 3200):
+                    await ws.send_bytes(pcm[i:i + 3200])
+                await ws.send_json(dict(type='end', id=trial))
+
+            with patch.object(session_manager, 'sessions', {'latency': avatar}):
+                async with client.ws_connect('/ws/audio?sessionid=latency') as ws:
+                    latency, held = await first_speech_latency(avatar, idle_s + rng.random() * 0.64, send)
+            results.append(latency)
+            holds.append(held)
+            print(f'{model} trial {trial}: {latency * 1000:.0f} ms, video held {held * 1000:.0f} ms', flush=True)
+    print(f'{model} batch_size=16 infer={infer_s}s: min {min(results) * 1000:.0f} '
+          f'median {sorted(results)[len(results) // 2] * 1000:.0f} max {max(results) * 1000:.0f} ms, '
+          f'longest hold {max(holds) * 1000:.0f} ms')
+
+
+if __name__ == '__main__':
+    import logging
+    logging.disable(logging.INFO)
+    asyncio.run(bench(sys.argv[1] if len(sys.argv) > 1 else 'wav2lip',
+                      int(sys.argv[2]) if len(sys.argv) > 2 else 5))
