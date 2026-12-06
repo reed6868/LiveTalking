@@ -25,15 +25,20 @@ class BaseTTS:
         self.input_stream = BytesIO()
 
         self.msgqueue = Queue()
-        self.state = State.RUNNING
+        self._job_epoch = None
+
+    @property
+    def state(self):
+        return State.RUNNING if self._job_epoch == self.parent.epoch else State.PAUSE
 
     def flush_talk(self):
-        self.msgqueue.queue.clear()
-        self.state = State.PAUSE
+        with self.msgqueue.mutex:
+            self.msgqueue.queue.clear()
 
-    def put_msg_txt(self, msg: str, datainfo: dict = {}): 
-        if len(msg) > 0:
-            self.msgqueue.put((msg, datainfo))
+    def put_msg_txt(self, msg: str, datainfo: dict = {}):
+        epoch = datainfo.get('_epoch', self.parent.epoch)
+        if msg and epoch == self.parent.epoch:
+            self.msgqueue.put((msg, dict(datainfo, _epoch=epoch, _sentence=object())))
 
     def render(self, quit_event):
         process_thread = Thread(target=self.process_tts, args=(quit_event,))
@@ -43,10 +48,11 @@ class BaseTTS:
         while not quit_event.is_set():
             try:
                 msg: tuple[str, dict] = self.msgqueue.get(block=True, timeout=1)
-                self.state = State.RUNNING
             except queue.Empty:
                 continue
-            self.txt_to_audio(msg)
+            self._job_epoch = msg[1]['_epoch']
+            if self.state == State.RUNNING:
+                self.txt_to_audio(msg)
         self.stop_tts()
         logger.info('ttsreal thread stop')
     

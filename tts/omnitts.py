@@ -145,7 +145,9 @@ class OmniTTS(BaseTTS):
                     end = time.perf_counter()
                     logger.info(f"OmniTTS first chunk latency: {end - start:.2f}s")
                     first = False
-                if chunk and self.state == State.RUNNING:
+                if self.state != State.RUNNING:
+                    return
+                if chunk:
                     yield chunk
 
         except requests.exceptions.Timeout:

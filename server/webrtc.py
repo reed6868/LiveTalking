@@ -134,13 +134,13 @@ class PlayerStreamTrack(MediaStreamTrack):
                 await asyncio.sleep(0.005)
                 
         pts, time_base = await self.next_timestamp()
-        frame.pts = pts
-        frame.time_base = time_base
-        if eventpoint and self._player is not None:
-            self._player.notify(eventpoint)
-        if frame is None:
+        if frame is None or self._player is None:
             self.stop()
             raise Exception
+        frame.pts = pts
+        frame.time_base = time_base
+        if self.kind == 'audio':
+            return self._player.handoff_audio(frame, eventpoint)
         if self.kind == 'video':
             self.totaltime += (time.perf_counter() - self.lasttime)
             self.framecount += 1
@@ -166,6 +166,12 @@ def player_worker_thread(
     container
 ):
     container.render(quit_event)
+
+def _silence_audio(frame):
+    for plane in frame.planes:
+        plane.update(bytes(plane.buffer_size))
+    return frame
+
 
 class HumanPlayer:
 
@@ -202,9 +208,8 @@ class HumanPlayer:
     def get_buffer_size(self) -> int:
         return self.__video._queue.qsize()
 
-    def notify(self,eventpoint):
-        if self.__container is not None:
-            self.__container.notify(eventpoint)
+    def handoff_audio(self, frame, eventpoint):
+        return self.__container.handoff_audio(frame, eventpoint, silence=_silence_audio)
 
     @property
     def audio(self) -> MediaStreamTrack:

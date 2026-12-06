@@ -103,6 +103,8 @@ class DoubaoTTS(BaseTTS):
 
                 first = True
                 for line in res.iter_lines(decode_unicode=True):
+                    if self.state != State.RUNNING:
+                        return
                     if not line:
                         continue
                     try:
@@ -120,8 +122,7 @@ class DoubaoTTS(BaseTTS):
                             end = time.perf_counter()
                             logger.info(f"doubao tts Time to first chunk: {end - start}s")
                             first = False
-                        if self.state == State.RUNNING:
-                            yield base64.b64decode(b64)
+                        yield base64.b64decode(b64)
                     elif code == END_CODE:
                         break
                     else:

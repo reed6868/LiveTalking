@@ -20,17 +20,15 @@
 
 import math
 from numpy.typing import NDArray
-import torch
 import numpy as np
 import subprocess
 import os
 import time
 import cv2
 import glob
-import resampy
 import queue
 from queue import Queue
-from threading import Thread, Event
+from threading import Thread, Event, Lock
 from io import BytesIO
 import soundfile as sf
 import asyncio
@@ -39,7 +37,6 @@ import json
 import importlib
 import registry
 
-import torch.multiprocessing as mp
 from dataclasses import dataclass, field
 
 from av import AudioFrame, VideoFrame
@@ -66,6 +63,9 @@ class BaseAvatar:
         self.sample_rate = 16000
         self.chunk = self.sample_rate // (opt.fps*2) # 320 samples per chunk (20ms)
         self.sessionid = self.opt.sessionid
+        self.epoch = 0
+        self._handoff_lock = Lock()
+        self._active_sentences = {}
 
         self.speaking = False
         self.recording = False
@@ -129,43 +129,32 @@ class BaseAvatar:
             self.tts.put_msg_txt(msg, datainfo)
     
     def put_audio_frame(self, audio_chunk:NDArray[np.float32], datainfo:dict={}): # 16khz 20ms pcm
-        if hasattr(self, 'asr'):
+        datainfo = dict(datainfo, _epoch=datainfo.get('_epoch', self.epoch))
+        if hasattr(self, 'asr') and datainfo['_epoch'] == self.epoch:
             self.asr.put_audio_frame(audio_chunk, datainfo)
 
-    def put_audio_file(self, filebyte, datainfo:dict={}): 
-        input_stream = BytesIO(filebyte)
-        stream = self.__create_bytes_stream(input_stream)
-        streamlen = stream.shape[0]
-        idx = 0
-        first = True
-        while streamlen >= self.chunk:
-            eventpoint = {}
-            if first:
-                eventpoint = {'status': 'start'}
-                first = False
-            if streamlen - self.chunk < self.chunk:
-                eventpoint = {'status': 'end'}
-            eventpoint.update(**datainfo) 
-            self.put_audio_frame(stream[idx:idx+self.chunk], eventpoint)
-            streamlen -= self.chunk
-            idx += self.chunk
+    def put_audio_file(self, filebyte, datainfo:dict={}):
+        self._put_audio_stream(filebyte, datainfo, from_bytes=True)
 
-    def put_audio_filepath(self, filepath, datainfo:dict={}): 
-        stream = self.__create_bytes_stream(filepath)
-        streamlen = stream.shape[0]
-        idx = 0
-        first = True
-        while streamlen >= self.chunk:
-            eventpoint = {}
-            if first:
-                eventpoint = {'status': 'start'}
-                first = False
-            if streamlen - self.chunk < self.chunk:
-                eventpoint = {'status': 'end'}
-            eventpoint.update(**datainfo) 
-            self.put_audio_frame(stream[idx:idx+self.chunk], eventpoint)
-            streamlen -= self.chunk
-            idx += self.chunk
+    def put_audio_filepath(self, filepath, datainfo:dict={}):
+        self._put_audio_stream(filepath, datainfo)
+
+    def _put_audio_stream(self, source, datainfo, from_bytes=False):
+        epoch = datainfo.get('_epoch', self.epoch)
+        if epoch != self.epoch:
+            return
+        stream = self.__create_bytes_stream(BytesIO(source) if from_bytes else source)
+        frames = len(stream) // self.chunk
+        datainfo = dict(datainfo, _epoch=epoch, _sentence=object())
+        for i in range(frames):
+            if epoch != self.epoch:
+                break
+            eventpoint = datainfo.copy()
+            if i == 0:
+                eventpoint.update(status='start', _ends_sentence=(frames == 1))
+            elif i == frames - 1:
+                eventpoint['status'] = 'end'
+            self.put_audio_frame(stream[i*self.chunk:(i+1)*self.chunk], eventpoint)
     
     def __create_bytes_stream(self, byte_stream):
         stream, sample_rate = sf.read(byte_stream) # [T*sample_rate,] float64
@@ -177,20 +166,24 @@ class BaseAvatar:
             stream = stream[:, 0]
     
         if sample_rate != self.sample_rate and stream.shape[0] > 0:
+            import resampy
+
             logger.info(f'[WARN] audio sample rate is {sample_rate}, resampling into {self.sample_rate}.')
             stream = resampy.resample(x=stream, sr_orig=sample_rate, sr_new=self.sample_rate)
 
         return stream
 
     def flush_talk(self):
-        if hasattr(self, 'tts') and hasattr(self.tts, 'flush_talk'):
-            self.tts.flush_talk()
-        if hasattr(self, 'asr') and hasattr(self.asr, 'flush_talk'):
-            self.asr.flush_talk()
-        self.custom_audiotype = 0  
-
-    # def flush(self):
-    #     self.flush_talk()
+        with self._handoff_lock:
+            if hasattr(getattr(self, 'tts', None), 'flush_talk'):
+                self.tts.flush_talk()
+            if hasattr(getattr(self, 'asr', None), 'flush_talk'):
+                self.asr.flush_talk()
+            self.custom_audiotype = 0
+            self.epoch += 1
+            for event in self._active_sentences.values():
+                self.notify(dict(event, status='end', interrupted=True))
+            self._active_sentences.clear()
 
     def is_speaking(self) -> bool:
         return self.speaking
@@ -223,10 +216,31 @@ class BaseAvatar:
         for q in self.msgqueues:
             q.put(msg)
 
+    def handoff_audio(self, frame, eventpoint, write=None, silence=np.zeros_like):
+        # An interrupt and a transport write must have a single order.
+        with self._handoff_lock:
+            eventpoint = eventpoint or {}
+            if eventpoint.get('_epoch', self.epoch) != self.epoch:
+                frame = silence(frame)
+                eventpoint = {}
+
+            result = write(frame) if write else frame
+            status = eventpoint.get('status')
+            sentence = eventpoint.get('_sentence')
+            if status == 'start':
+                self._active_sentences[sentence] = eventpoint
+                self.notify(eventpoint)
+            if status == 'end' or eventpoint.get('_ends_sentence'):
+                start = self._active_sentences.pop(sentence, None)
+                if start is not None:
+                    self.notify({**start, **eventpoint, 'status': 'end'})
+            return result
+
     def notify(self, eventpoint:dict):
-        if eventpoint and eventpoint.get('status'):
-            logger.info("notify:%s", eventpoint)
-            self.send_msg(json.dumps(eventpoint))
+        eventpoint = {k: v for k, v in eventpoint.items()
+                      if k not in ('_epoch', '_sentence', '_ends_sentence')}
+        logger.info("notify:%s", eventpoint)
+        self.send_msg(json.dumps(eventpoint))
 
     def start_recording(self):
         if self.recording:
@@ -472,7 +486,7 @@ class BaseAvatar:
         self.init_customindex()
         self.tts.render(quit_event)
 
-        infer_quit_event = mp.Event()
+        infer_quit_event = Event()
         infer_thread = Thread(target=self.inference, args=(infer_quit_event,))
         infer_thread.start()
         

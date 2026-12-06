@@ -86,10 +86,10 @@ class VirtualCamOutput(BaseOutput):
         stream.start_stream()
         while not self._quit_event.is_set():
             try:
-                data = self._audio_queue.get(block=True, timeout=1)
-                stream.write(data)
+                frame, eventpoint = self._audio_queue.get(block=True, timeout=1)
             except queue.Empty:
                 continue
+            self.parent.handoff_audio(frame, eventpoint, lambda pcm: stream.write(pcm.tobytes()))
         stream.close()
         p.terminate()
 
@@ -205,8 +205,7 @@ class VirtualCamOutput(BaseOutput):
 
     def push_audio_frame(self, frame, eventpoint=None) -> None:
         if self._audio_queue:
-            self._audio_queue.put(frame.tobytes())
-            self.parent.notify(eventpoint)
+            self._audio_queue.put((frame, eventpoint))
 
     def get_buffer_size(self) -> int:
         # 供渲染线程限流，避免管线跑在播放前面导致音视频延迟持续增大

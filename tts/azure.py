@@ -101,7 +101,7 @@ class AzureTTS(BaseTTS):
 
         self.audio_buffer += data
         chunk_bytes = self.chunk * 2  # 320 samples * 2 bytes (int16)
-        while len(self.audio_buffer) >= chunk_bytes:
+        while len(self.audio_buffer) >= chunk_bytes and self.state == State.RUNNING:
             raw = self.audio_buffer[:chunk_bytes]
             self.audio_buffer = self.audio_buffer[chunk_bytes:]
 

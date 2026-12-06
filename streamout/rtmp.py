@@ -76,8 +76,8 @@ class RTMPOutput(BaseOutput):
                 
                 # Consume any buffered audio that arrived before the first video frame
                 while not self._audio_queue.empty():
-                    buffered_audio = self._audio_queue.get()
-                    self._streamer.stream_frame_audio(buffered_audio)
+                    buffered_audio, eventpoint = self._audio_queue.get()
+                    self.parent.handoff_audio(buffered_audio, eventpoint, self._streamer.stream_frame_audio)
                     
             import cv2
             # Convert BGR (OpenCV) to RGB since Streamer expects RGB memory layout
@@ -105,10 +105,9 @@ class RTMPOutput(BaseOutput):
                 frame = frame.astype(np.float32) / 32767.0
             
             if self._streamer:
-                self._streamer.stream_frame_audio(frame)
-                self.parent.notify(eventpoint)
+                self.parent.handoff_audio(frame, eventpoint, self._streamer.stream_frame_audio)
             else:
-                self._audio_queue.put(frame)
+                self._audio_queue.put((frame, eventpoint))
 
     def stop(self) -> None:
         self._quit_event = True

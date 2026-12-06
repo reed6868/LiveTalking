@@ -53,6 +53,8 @@ class XTTS(BaseTTS):
             first = True
         
             for chunk in res.iter_content(chunk_size=None): #24K*20ms*2
+                if self.state != State.RUNNING:
+                    break
                 if first:
                     end = time.perf_counter()
                     logger.info(f"xtts Time to first chunk: {end-start}s")
@@ -75,7 +77,7 @@ class XTTS(BaseTTS):
                 #stream = self.__create_bytes_stream(byte_stream)
                 streamlen = stream.shape[0]
                 idx=0
-                while streamlen >= self.chunk:
+                while streamlen >= self.chunk and self.state == State.RUNNING:
                     eventpoint={}
                     if first:
                         eventpoint={'status':'start','text':text}
