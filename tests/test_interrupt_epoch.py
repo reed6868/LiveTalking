@@ -52,6 +52,8 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
     async def test_sentence_events_and_audio_at_paced_handoff(self):
         rng = random.Random(331519)
         avatar = avatar_session()
+        lip_frame = np.full_like(avatar.frame_list_cycle[0], 255)
+        avatar.inference_batch = Mock(return_value=[lip_frame])
         messages = queue.Queue()
         avatar.add_msgqueue(messages)
         player = HumanPlayer(avatar)
@@ -81,7 +83,7 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
         with patch.object(logger, 'info'):
             for sentence in range(1, 101):
                 length = rng.randint(1, 5)
-                cut = rng.choice(('queued', 'synthesizing', 'asr', 'rendered', 'pacing', None, None))
+                cut = rng.choice(('queued', 'synthesizing', 'asr', 'features', 'rendered', 'pacing', None, None))
                 epoch = avatar.epoch
                 signal = sentence * 200
 
@@ -112,11 +114,17 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
                     if count == 1:
                         avatar.asr.output_queue.put(AudioFrameData(np.zeros(avatar.chunk), type=1))
                     avatar.asr.feat_queue.put(None)
+                    if cut == 'features' and i == 0:
+                        interrupt()
+                    expected_inferences = avatar.inference_batch.call_count + (epoch == avatar.epoch)
                     avatar.inference(Mock(**{'is_set.side_effect': [False, True]}))
+                    self.assertEqual(avatar.inference_batch.call_count, expected_inferences)
                     if cut == 'rendered' and i == 0:
                         interrupt()
                     avatar.process_frames(Mock(**{'is_set.side_effect': [False, True]}))
-                    player.video._queue.get_nowait()
+                    video, _ = player.video._queue.get_nowait()
+                    expected_pixel = 255 if epoch == avatar.epoch else 0
+                    self.assertEqual(video.to_ndarray(format='bgr24')[-1, 0, 0], expected_pixel)
                     pending.extend((epoch, sentence, j, length, signal) for j in range(i, i + count))
                     if count == 1:
                         pending.append((epoch, sentence, length, length, 0))
@@ -141,6 +149,33 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
                 pending.pop()
                 np.testing.assert_array_equal((await player.audio.recv()).to_ndarray(), 0)
         self.assertEqual(sse_events(messages), expected)
+
+    def test_webrtc_video_backpressure_releases_when_track_stops(self):
+        avatar = avatar_session()
+        player = HumanPlayer(avatar)
+        frame = avatar.frame_list_cycle[0]
+        for _ in range(3):
+            player.push_video(frame)
+
+        entered_enqueue = Event()
+        put = player.video._queue.put
+
+        def enqueue(*args, **kwargs):
+            entered_enqueue.set()
+            put(*args, **kwargs)
+
+        with patch.object(player.video._queue, 'put', enqueue):
+            producer = Thread(target=player.push_video, args=(frame,), daemon=True)
+            producer.start()
+            try:
+                self.assertTrue(entered_enqueue.wait(timeout=1))
+                producer.join(timeout=0.02)
+                self.assertTrue(producer.is_alive())
+                self.assertEqual(player.get_buffer_size(), 3)
+            finally:
+                player.video.stop()
+                producer.join(timeout=1)
+        self.assertFalse(producer.is_alive())
 
     def test_rtmp_and_virtualcam_check_buffered_audio_at_write(self):
         avatar = avatar_session()

@@ -55,7 +55,8 @@ class PlayerStreamTrack(MediaStreamTrack):
         super().__init__()  # don't forget this!
         self.kind = kind
         self._player = player
-        self._queue = queue.Queue(maxsize=100)
+        # Three queued frames plus one being paced and one waiting to enqueue.
+        self._queue = queue.Queue(maxsize=3 if kind == 'video' else 100)
         self.timelist = [] #记录最近包的时间戳
         self.current_frame_count = 0
         if self.kind == 'video':
@@ -179,7 +180,7 @@ class HumanPlayer:
         self, avatar_session, format=None, options=None, timeout=None, loop=False, decode=True
     ):
         self.__thread: Optional[threading.Thread] = None
-        self.__thread_quit: Optional[threading.Event] = None
+        self.__thread_quit = threading.Event()
 
         # examine streams
         self.__started: Set[PlayerStreamTrack] = set()
@@ -196,14 +197,22 @@ class HumanPlayer:
     def push_video(self, frame):
         from av import VideoFrame
         new_frame = VideoFrame.from_ndarray(frame, format="bgr24")
-        self.__video._queue.put((new_frame, None))
+        self._enqueue(self.__video, new_frame, None)
 
     def push_audio(self, frame, eventpoint=None):
         from av import AudioFrame
         new_frame = AudioFrame(format='s16', layout='mono', samples=frame.shape[0])
         new_frame.planes[0].update(frame.tobytes())
         new_frame.sample_rate = 16000
-        self.__audio._queue.put((new_frame, eventpoint))
+        self._enqueue(self.__audio, new_frame, eventpoint)
+
+    def _enqueue(self, track, frame, eventpoint):
+        while track.readyState == 'live' and not self.__thread_quit.is_set():
+            try:
+                track._queue.put((frame, eventpoint), timeout=VIDEO_PTIME)
+                return
+            except queue.Full:
+                continue
 
     def get_buffer_size(self) -> int:
         return self.__video._queue.qsize()
@@ -229,7 +238,7 @@ class HumanPlayer:
         self.__started.add(track)
         if self.__thread is None:
             self.__log_debug("Starting worker thread")
-            self.__thread_quit = threading.Event()
+            self.__thread_quit.clear()
             self.__thread = threading.Thread(
                 name="media-player",
                 target=player_worker_thread,

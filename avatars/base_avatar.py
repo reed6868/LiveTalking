@@ -356,13 +356,12 @@ class BaseAvatar:
             except queue.Empty:
                 continue
                 
-            is_all_silence = True
-            audio_frames: list[AudioFrameData] = []
-            for _ in range(self.batch_size * 2):
-                audioframe:AudioFrameData = self.asr.output_queue.get()
-                if audioframe.type == 0:
-                    is_all_silence = False               
-                audio_frames.append(audioframe)
+            audio_frames = [self.asr.output_queue.get() for _ in range(self.batch_size * 2)]
+            epoch = self.epoch
+            is_all_silence = not any(
+                frame.type == 0 and frame.userdata.get('_epoch', epoch) == epoch
+                for frame in audio_frames
+            )
 
              # 检测状态变化
             current_speaking = not is_all_silence
@@ -413,16 +412,17 @@ class BaseAvatar:
             except queue.Empty:
                 continue
             
-            # 检测状态变化
-            current_speaking = not (audio_frames[0].type!=0 and audio_frames[1].type!=0)
+            epoch = self.epoch
+            stale_audio = any(frame.userdata.get('_epoch', epoch) != epoch for frame in audio_frames)
+            current_speaking = not stale_audio and any(frame.type == 0 for frame in audio_frames)
             if current_speaking != _last_speaking:
                 logger.info(f"状态切换：{'说话' if _last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
                 _transition_start = time.time()
             _last_speaking = current_speaking
 
-            if audio_frames[0].type!=0 and audio_frames[1].type!=0: #全为静音数据，只需要取fullimg
+            if not current_speaking: #全为静音数据，只需要取fullimg
                 self.speaking = False
-                audiotype = audio_frames[0].type
+                audiotype = 1 if stale_audio else audio_frames[0].type
                 if self.custom_index.get(audiotype) is not None: #有自定义视频
                     mirindex = mirror_index(len(self.custom_img_cycle[audiotype]),self.custom_index[audiotype])
                     target_frame = self.custom_img_cycle[audiotype][mirindex]
