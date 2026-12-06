@@ -5,7 +5,9 @@
 import json
 import asyncio
 import threading
-from aiohttp import web
+
+import numpy as np
+from aiohttp import WSMsgType, web
 
 from utils.logger import logger
 
@@ -130,6 +132,87 @@ async def humanaudio(request):
     except Exception as e:
         logger.exception('humanaudio exception:')
         return json_error(str(e))
+
+
+PCM_FRAME_BYTES = 640
+
+
+def _rechunk_pcm(pcm: bytes, *, end: bool = False) -> tuple[list[bytes], bytes]:
+    if end:
+        pcm = pcm[:len(pcm) - len(pcm) % 2]
+        pcm += bytes(-len(pcm) % PCM_FRAME_BYTES)
+        ready = len(pcm)
+    else:
+        # Keep the last complete frame available for the end marker.
+        ready = max(0, len(pcm) // PCM_FRAME_BYTES - 1) * PCM_FRAME_BYTES
+    return [pcm[i:i + PCM_FRAME_BYTES] for i in range(0, ready, PCM_FRAME_BYTES)], pcm[ready:]
+
+
+async def ws_audio(request):
+    sessionid = request.query.get('sessionid', '')
+    ws = web.WebSocketResponse(max_msg_size=0)
+    await ws.prepare(request)
+    avatar = get_session(request, sessionid)
+    if avatar is None:
+        await ws.close(code=4404)
+        return ws
+
+    sentence = None
+    pending = b''
+    started = False
+
+    def send_frames(frames, *, end=False):
+        nonlocal started
+        for index, frame in enumerate(frames):
+            datainfo = sentence.copy()
+            last = end and index == len(frames) - 1
+            if not started:
+                datainfo.update(status='start', _ends_sentence=last)
+                started = True
+            elif last:
+                datainfo['status'] = 'end'
+            audio = np.frombuffer(frame, dtype='<i2').astype(np.float32) / 32768
+            avatar.put_audio_frame(audio, datainfo)
+
+    try:
+        async for msg in ws:
+            if get_session(request, sessionid) is not avatar:
+                await ws.close(code=4404)
+                break
+            active = sentence is not None and sentence['_epoch'] == avatar.epoch
+            if not active:
+                pending = b''
+            if msg.type == WSMsgType.BINARY:
+                if active:
+                    frames, pending = _rechunk_pcm(pending + msg.data)
+                    send_frames(frames)
+                continue
+            if msg.type != WSMsgType.TEXT:
+                break
+            try:
+                control = json.loads(msg.data)
+            except (ValueError, RecursionError):
+                control = None
+            match control:
+                case {'type': 'begin', 'id': (int() | str()) as ident, 'text': str() as text,
+                      'action': (str() | None) as action} if not active:
+                    sentence = dict(id=ident, text=text, action=action, _epoch=avatar.epoch, _sentence=object())
+                    started = False
+                case {'type': 'end', 'id': ident} if sentence is not None and ident == sentence['id']:
+                    if active:
+                        if len(pending) % 2:
+                            logger.warning('Discarding odd trailing PCM byte in session %s', sessionid)
+                        frames, pending = _rechunk_pcm(pending, end=True)
+                        send_frames(frames, end=True)
+                    sentence = None
+                case _:
+                    await ws.close(code=1008, message=b'invalid audio message')
+                    break
+    finally:
+        # Finish through handoff using complete PCM only.
+        if sentence is not None and sentence['_epoch'] == avatar.epoch and len(pending) >= PCM_FRAME_BYTES:
+            send_frames([pending[:PCM_FRAME_BYTES]], end=True)
+    return ws
 
 
 async def set_audiotype(request):
@@ -272,6 +355,7 @@ def setup_routes(app):
     app.router.add_get("/", index)
     app.router.add_post("/human", human)
     app.router.add_post("/humanaudio", humanaudio)
+    app.router.add_get("/ws/audio", ws_audio)
     app.router.add_post("/set_audiotype", set_audiotype)
     app.router.add_post("/record", record)
     app.router.add_post("/interrupt_talk", interrupt_talk)
