@@ -37,11 +37,11 @@ from avatars.audio_features.mel import MelASR
 import asyncio
 from av import AudioFrame, VideoFrame
 from avatars.wav2lip.models import Wav2Lip
-from avatars.base_avatar import BaseAvatar
+from avatars.base_avatar import AvatarAssets, BaseAvatar
 
 from tqdm import tqdm
 from utils.logger import logger
-from utils.image import read_imgs, mirror_index
+from utils.image import read_imgs
 from utils.device import initialize_device
 from registry import register
 
@@ -85,7 +85,7 @@ def load_avatar(avatar_id):
     input_face_list = sorted(input_face_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     face_list_cycle = read_imgs(input_face_list)
 
-    return frame_list_cycle,face_list_cycle,coord_list_cycle
+    return AvatarAssets(frame_list_cycle, face_list_cycle, coord_list_cycle)
 
 @torch.no_grad()
 def warm_up(batch_size,model,modelres):
@@ -99,7 +99,7 @@ def warm_up(batch_size,model,modelres):
 class LipReal(BaseAvatar):
     @torch.no_grad()
     def __init__(self, opt, model, avatar):
-        super().__init__(opt)
+        super().__init__(opt, avatar)
 
         #self.fps = opt.fps # 20 ms per frame
         
@@ -107,25 +107,15 @@ class LipReal(BaseAvatar):
         # self.idx = 0
         # self.res_frame_queue = Queue(self.batch_size*2)
         self.model = model
-
-        self.frame_list_cycle,self.face_list_cycle,self.coord_list_cycle = avatar
-
         self.asr = MelASR(opt,self)
         self.asr.warm_up()
     
-    def inference_batch(self, index, audiofeat_batch):
-        # 这里的 index 是针对当前 avatar 的索引
-        # 返回一个 batch 的推理结果，batch 大小由 self.batch_size 决定
-        length = len(self.face_list_cycle)
-        img_batch = []
-        for i in range(self.batch_size):
-            idx = mirror_index(length, index + i)
-            face = self.face_list_cycle[idx]
-            img_batch.append(face)
-        img_batch, audiofeat_batch = np.asarray(img_batch), np.asarray(audiofeat_batch)
+    def inference_batch(self, frames, audiofeat_batch):
+        img_batch = np.asarray([frame.assets.inputs[frame.index] for frame in frames])
+        audiofeat_batch = np.asarray(audiofeat_batch)
 
         img_masked = img_batch.copy()
-        img_masked[:, face.shape[0]//2:] = 0
+        img_masked[:, img_batch.shape[1]//2:] = 0
 
         img_batch = np.concatenate((img_masked, img_batch), axis=3) / 255.
         audiofeat_batch = np.reshape(audiofeat_batch, [len(audiofeat_batch), audiofeat_batch.shape[1], audiofeat_batch.shape[2], 1])
@@ -138,9 +128,10 @@ class LipReal(BaseAvatar):
         pred = pred.cpu().numpy().transpose(0, 2, 3, 1) * 255.
         return pred
 
-    def paste_back_frame(self,pred_frame,idx:int):
-        bbox = self.coord_list_cycle[idx]
-        combine_frame = self.frame_list_cycle[idx].copy()
+    def paste_back_frame(self, pred_frame, frame):
+        assets, idx, _ = frame
+        bbox = assets.coords[idx]
+        combine_frame = assets.frames[idx].copy()
         y1, y2, x1, x2 = bbox
         res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1))
         combine_frame[y1:y2, x1:x2] = res_frame

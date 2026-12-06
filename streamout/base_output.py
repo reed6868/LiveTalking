@@ -32,7 +32,7 @@ class BaseOutput(ABC):
         ...
 
     @abstractmethod
-    def push_video_frame(self, frame) -> None:
+    def push_video_frame(self, frame, action=None) -> None:
         """推送视频帧"""
         ...
 

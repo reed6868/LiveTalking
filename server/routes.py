@@ -230,6 +230,28 @@ async def set_audiotype(request):
         return json_error(str(e))
 
 
+async def actions(request):
+    avatar_session = get_session(request, request.query.get('sessionid', ''))
+    if avatar_session is None:
+        return json_error("session not found")
+    return json_ok(data=sorted(avatar_session.actions))
+
+
+async def action(request):
+    try:
+        params = await request.json()
+    except ValueError:
+        return json_error("invalid JSON")
+    if not isinstance(params, dict) or not isinstance(params.get('sessionid'), str):
+        return json_error("sessionid must be a string")
+    avatar_session = get_session(request, params['sessionid'])
+    if avatar_session is None:
+        return json_error("session not found")
+    if not avatar_session.request_action(params.get('name')):
+        return json_error("unknown action")
+    return json_ok()
+
+
 async def record(request):
     """录制控制"""
     try:
@@ -357,6 +379,8 @@ def setup_routes(app):
     app.router.add_post("/humanaudio", humanaudio)
     app.router.add_get("/ws/audio", ws_audio)
     app.router.add_post("/set_audiotype", set_audiotype)
+    app.router.add_get("/actions", actions)
+    app.router.add_post("/action", action)
     app.router.add_post("/record", record)
     app.router.add_post("/interrupt_talk", interrupt_talk)
     app.router.add_post("/is_speaking", is_speaking)

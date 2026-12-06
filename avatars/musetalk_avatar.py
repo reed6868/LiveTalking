@@ -43,11 +43,11 @@ from avatars.musetalk.whisper.audio2feature import Audio2Feature
 from avatars.audio_features.whisper import WhisperASR
 import asyncio
 from av import AudioFrame, VideoFrame
-from avatars.base_avatar import BaseAvatar
+from avatars.base_avatar import AvatarAssets, BaseAvatar
 
 from tqdm import tqdm
 from utils.logger import logger
-from utils.image import read_imgs, mirror_index
+from utils.image import read_imgs
 from utils.device import initialize_device
 from registry import register
 
@@ -88,7 +88,8 @@ def load_avatar(avatar_id):
     input_mask_list = glob.glob(os.path.join(mask_out_path, '*.[jpJP][pnPN]*[gG]'))
     input_mask_list = sorted(input_mask_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     mask_list_cycle = read_imgs(input_mask_list)
-    return frame_list_cycle,mask_list_cycle,coord_list_cycle,mask_coords_list_cycle,input_latent_list_cycle
+    return AvatarAssets(frame_list_cycle, input_latent_list_cycle, coord_list_cycle,
+                        masks=mask_list_cycle, mask_coords=mask_coords_list_cycle)
 
 @torch.no_grad()
 def warm_up(batch_size,model):
@@ -111,7 +112,7 @@ def warm_up(batch_size,model):
 class MuseReal(BaseAvatar):
     @torch.no_grad()
     def __init__(self, opt, model, avatar):
-        super().__init__(opt)
+        super().__init__(opt, avatar)
 
         #self.fps = opt.fps # 20 ms per frame
 
@@ -121,24 +122,14 @@ class MuseReal(BaseAvatar):
 
         self.vae, self.unet, self.pe, self.timesteps, self.audio_processor = model
 
-        self.frame_list_cycle,self.mask_list_cycle,self.coord_list_cycle,self.mask_coords_list_cycle, self.input_latent_list_cycle = avatar
-
         self.asr = WhisperASR(opt,self,self.audio_processor)
         self.asr.warm_up()
     
 
     @torch.no_grad()
-    def inference_batch(self, index, audiofeat_batch):
-        # 这里的 index 是针对当前 avatar 的索引
-        # 返回一个 batch 的推理结果，batch 大小由 self.batch_size 决定
-        length = len(self.input_latent_list_cycle)
+    def inference_batch(self, frames, audiofeat_batch):
         whisper_batch = np.stack(audiofeat_batch)
-        latent_batch = []
-        for i in range(self.batch_size):
-            idx = mirror_index(length, index + i)
-            latent = self.input_latent_list_cycle[idx]
-            latent_batch.append(latent)
-        latent_batch = torch.cat(latent_batch, dim=0)
+        latent_batch = torch.cat([frame.assets.inputs[frame.index] for frame in frames], dim=0)
         
         audio_feature_batch = torch.from_numpy(whisper_batch)
         audio_feature_batch = audio_feature_batch.to(device=self.unet.device,
@@ -152,14 +143,15 @@ class MuseReal(BaseAvatar):
         pred = self.vae.decode_latents(pred_latents)
         return pred
 
-    def paste_back_frame(self,pred_frame,idx:int):
-        bbox = self.coord_list_cycle[idx]
-        ori_frame = self.frame_list_cycle[idx].copy()
+    def paste_back_frame(self, pred_frame, frame):
+        assets, idx, _ = frame
+        bbox = assets.coords[idx]
+        ori_frame = assets.frames[idx].copy()
         x1, y1, x2, y2 = bbox
 
         res_frame = cv2.resize(pred_frame.astype(np.uint8),(x2-x1,y2-y1))
-        mask = self.mask_list_cycle[idx]
-        mask_crop_box = self.mask_coords_list_cycle[idx]
+        mask = assets.masks[idx]
+        mask_crop_box = assets.mask_coords[idx]
 
         combine_frame = get_image_blending(ori_frame,res_frame,bbox,mask,mask_crop_box)
         return combine_frame

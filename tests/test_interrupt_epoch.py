@@ -15,7 +15,7 @@ import numpy as np
 import soundfile as sf
 
 from avatars.audio_features.base_asr import BaseASR
-from avatars.base_avatar import AudioFrameData, BaseAvatar
+from avatars.base_avatar import AudioFrameData, AvatarAssets, BaseAvatar
 from llm import llm_response
 from server.webrtc import AUDIO_TIME_BASE, HumanPlayer
 from streamout.rtmp import RTMPOutput
@@ -23,14 +23,14 @@ from streamout.virtualcam import VirtualCamOutput
 from utils.logger import logger
 
 
-def avatar_session():
-    opt = SimpleNamespace(fps=25, batch_size=1, l=0, r=0, sessionid='test',
+def avatar_session(batch_size=1):
+    opt = SimpleNamespace(fps=25, batch_size=batch_size, l=0, r=0, sessionid='test',
                           tts='edgetts', transport='webrtc', REF_FILE=None)
-    avatar = BaseAvatar(opt)
+    frames = [np.zeros((32, 32, 3), dtype=np.uint8)]
+    avatar = BaseAvatar(opt, AvatarAssets(frames, frames, [(0, 0, 1, 1)]))
     avatar.asr = BaseASR(opt, avatar)
-    avatar.frame_list_cycle = [np.zeros((32, 32, 3), dtype=np.uint8)]
-    avatar.inference_batch = lambda index, features: avatar.frame_list_cycle
-    avatar.paste_back_frame = lambda frame, index: frame
+    avatar.inference_batch = lambda selections, features: frames
+    avatar.paste_back_frame = lambda frame, selection: frame
     return avatar
 
 
@@ -52,7 +52,7 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
     async def test_sentence_events_and_audio_at_paced_handoff(self):
         rng = random.Random(331519)
         avatar = avatar_session()
-        lip_frame = np.full_like(avatar.frame_list_cycle[0], 255)
+        lip_frame = np.full_like(avatar.avatar.frames[0], 255)
         avatar.inference_batch = Mock(return_value=[lip_frame])
         messages = queue.Queue()
         avatar.add_msgqueue(messages)
@@ -153,7 +153,7 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
     def test_webrtc_video_backpressure_releases_when_track_stops(self):
         avatar = avatar_session()
         player = HumanPlayer(avatar)
-        frame = avatar.frame_list_cycle[0]
+        frame = avatar.avatar.frames[0]
         for _ in range(3):
             player.push_video(frame)
 
@@ -198,7 +198,7 @@ class InterruptEpochTest(unittest.IsolatedAsyncioTestCase):
             rtmp._starttime = rtmp._totalframe = 0
 
         rtmp._init_streamer = init_streamer
-        rtmp.push_video_frame(avatar.frame_list_cycle[0])
+        rtmp.push_video_frame(avatar.avatar.frames[0])
         np.testing.assert_array_equal(rtmp._streamer.stream_frame_audio.call_args.args[0], 0)
         rtmp.push_audio_frame(pcm, {'status': 'start', '_ends_sentence': True})
         self.assertTrue(rtmp._streamer.stream_frame_audio.call_args.args[0].any())
