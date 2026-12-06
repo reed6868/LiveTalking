@@ -43,6 +43,11 @@ def _llm_model(opt) -> str:
 
 
 def llm_response(message,avatar_session:'BaseAvatar',datainfo:dict={}):
+    epoch = datainfo.get('_epoch', avatar_session.epoch)
+    if epoch != avatar_session.epoch:
+        return
+    datainfo = dict(datainfo, _epoch=epoch)
+    completion = None
     try:
         opt = avatar_session.opt
         start = time.perf_counter()
@@ -61,6 +66,8 @@ def llm_response(message,avatar_session:'BaseAvatar',datainfo:dict={}):
         result=""
         first = True
         for chunk in completion:
+            if epoch != avatar_session.epoch:
+                return
             if len(chunk.choices)>0:
                 #print(chunk.choices[0].delta.content)
                 if first:
@@ -83,9 +90,11 @@ def llm_response(message,avatar_session:'BaseAvatar',datainfo:dict={}):
                 result = result+msg[lastpos:]
         end = time.perf_counter()
         logger.info(f"llm Time to last chunk: {end-start}s")
-        if result:
+        if result and epoch == avatar_session.epoch:
             avatar_session.put_msg_txt(result,datainfo)
 
-    except Exception as e:
-        logger.exception('llm exceptiopn:')
-        return
+    except Exception:
+        logger.exception('LLM response failed')
+    finally:
+        if hasattr(completion, 'close'):
+            completion.close()

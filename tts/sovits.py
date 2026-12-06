@@ -65,7 +65,9 @@ class SovitsTTS(BaseTTS):
                     end = time.perf_counter()
                     logger.info(f"gpt_sovits Time to first chunk: {end-start}s")
                     first = False
-                if chunk and self.state==State.RUNNING:
+                if self.state != State.RUNNING:
+                    return
+                if chunk:
                     yield chunk
             #print("gpt_sovits response.elapsed:", res.elapsed)
         except Exception as e:
@@ -98,7 +100,7 @@ class SovitsTTS(BaseTTS):
                 stream = self.__create_bytes_stream(byte_stream)
                 streamlen = stream.shape[0]
                 idx=0
-                while streamlen >= self.chunk:
+                while streamlen >= self.chunk and self.state == State.RUNNING:
                     eventpoint={}
                     if first:
                         eventpoint={'status':'start','text':text}

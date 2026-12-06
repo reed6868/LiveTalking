@@ -55,7 +55,8 @@ class PlayerStreamTrack(MediaStreamTrack):
         super().__init__()  # don't forget this!
         self.kind = kind
         self._player = player
-        self._queue = queue.Queue(maxsize=100)
+        # Three queued frames plus one being paced and one waiting to enqueue.
+        self._queue = queue.Queue(maxsize=3 if kind == 'video' else 100)
         self.timelist = [] #记录最近包的时间戳
         self.current_frame_count = 0
         if self.kind == 'video':
@@ -134,13 +135,13 @@ class PlayerStreamTrack(MediaStreamTrack):
                 await asyncio.sleep(0.005)
                 
         pts, time_base = await self.next_timestamp()
-        frame.pts = pts
-        frame.time_base = time_base
-        if eventpoint and self._player is not None:
-            self._player.notify(eventpoint)
-        if frame is None:
+        if frame is None or self._player is None:
             self.stop()
             raise Exception
+        frame.pts = pts
+        frame.time_base = time_base
+        if self.kind == 'audio':
+            return self._player.handoff_audio(frame, eventpoint)
         if self.kind == 'video':
             self.totaltime += (time.perf_counter() - self.lasttime)
             self.framecount += 1
@@ -167,13 +168,19 @@ def player_worker_thread(
 ):
     container.render(quit_event)
 
+def _silence_audio(frame):
+    for plane in frame.planes:
+        plane.update(bytes(plane.buffer_size))
+    return frame
+
+
 class HumanPlayer:
 
     def __init__(
         self, avatar_session, format=None, options=None, timeout=None, loop=False, decode=True
     ):
         self.__thread: Optional[threading.Thread] = None
-        self.__thread_quit: Optional[threading.Event] = None
+        self.__thread_quit = threading.Event()
 
         # examine streams
         self.__started: Set[PlayerStreamTrack] = set()
@@ -190,21 +197,28 @@ class HumanPlayer:
     def push_video(self, frame):
         from av import VideoFrame
         new_frame = VideoFrame.from_ndarray(frame, format="bgr24")
-        self.__video._queue.put((new_frame, None))
+        self._enqueue(self.__video, new_frame, None)
 
     def push_audio(self, frame, eventpoint=None):
         from av import AudioFrame
         new_frame = AudioFrame(format='s16', layout='mono', samples=frame.shape[0])
         new_frame.planes[0].update(frame.tobytes())
         new_frame.sample_rate = 16000
-        self.__audio._queue.put((new_frame, eventpoint))
+        self._enqueue(self.__audio, new_frame, eventpoint)
+
+    def _enqueue(self, track, frame, eventpoint):
+        while track.readyState == 'live' and not self.__thread_quit.is_set():
+            try:
+                track._queue.put((frame, eventpoint), timeout=VIDEO_PTIME)
+                return
+            except queue.Full:
+                continue
 
     def get_buffer_size(self) -> int:
         return self.__video._queue.qsize()
 
-    def notify(self,eventpoint):
-        if self.__container is not None:
-            self.__container.notify(eventpoint)
+    def handoff_audio(self, frame, eventpoint):
+        return self.__container.handoff_audio(frame, eventpoint, silence=_silence_audio)
 
     @property
     def audio(self) -> MediaStreamTrack:
@@ -224,7 +238,7 @@ class HumanPlayer:
         self.__started.add(track)
         if self.__thread is None:
             self.__log_debug("Starting worker thread")
-            self.__thread_quit = threading.Event()
+            self.__thread_quit.clear()
             self.__thread = threading.Thread(
                 name="media-player",
                 target=player_worker_thread,

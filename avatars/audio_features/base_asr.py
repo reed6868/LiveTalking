@@ -21,7 +21,6 @@ import numpy as np
 import queue
 from queue import Queue
 from numpy.typing import NDArray
-import torch.multiprocessing as mp
 
 from avatars.base_avatar import BaseAvatar,AudioFrameData
 
@@ -48,7 +47,8 @@ class BaseASR:
         #self.warm_up()
 
     def flush_talk(self):
-        self.queue.queue.clear()
+        with self.queue.mutex:
+            self.queue.queue.clear()
 
     def put_audio_frame(self,audio_chunk:NDArray[np.float32],datainfo:dict): #16khz 20ms pcm
         self.queue.put(AudioFrameData(data=audio_chunk,type=0,userdata=datainfo))
@@ -56,14 +56,13 @@ class BaseASR:
     #return frame:audio pcm; type: 0-normal speak, 1-silence; eventpoint:custom event sync with audio
     def get_audio_frame(self)->AudioFrameData:        
         try:
-            if self.parent and self.parent.custom_audiotype>1: #播放自定义音频,优先播放完自定义动作,可以通过interrupt打断动作播放
-                frame = self.parent.get_custom_audio_stream(self.parent.custom_audiotype)
-                type = self.parent.custom_audiotype
-                return AudioFrameData(data=frame, type=type, userdata={})
-            else:
-                frame = self.queue.get(block=True,timeout=0.01)
-                return frame
-            #print(f'[INFO] get frame {frame.shape}')
+            if self.parent:
+                epoch = self.parent.epoch
+                audiotype = self.parent.custom_audiotype
+                if audiotype > 1:
+                    frame = self.parent.get_custom_audio_stream(audiotype)
+                    return AudioFrameData(data=frame, type=audiotype, userdata={'_epoch': epoch})
+            return self.queue.get(block=True, timeout=0.01)
         except queue.Empty:
             frame = np.zeros(self.chunk, dtype=np.float32)
             return AudioFrameData(data=frame, type=1, userdata={})

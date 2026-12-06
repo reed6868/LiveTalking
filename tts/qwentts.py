@@ -83,13 +83,12 @@ class QwenTTS(BaseTTS):
 
                     elif event_type == 'response.audio.delta':
                         audio_b64 = response.get('delta', '')
-                        if audio_b64:
+                        if audio_b64 and not tts_ref._response_event.is_set():
                             pcm_data = base64.b64decode(audio_b64)
                             tts_ref._on_audio_data(pcm_data)
 
                     elif event_type == 'response.done':
                         logger.info("QwenTTS response done")
-                        tts_ref._flush_remainder()
                         tts_ref._response_event.set()
 
                     elif event_type == 'error':
@@ -106,14 +105,23 @@ class QwenTTS(BaseTTS):
             callback=self._callback,
             url=self.ws_url,
         )
+        self._connect()
+        logger.info(f"QwenTTS 初始化完成: model={self.model}, voice={self.voice}")
+
+    def _connect(self):
         self._tts_client.connect()
         self._tts_client.update_session(
             voice=self.voice,
-            response_format=AudioFormat.PCM_24000HZ_MONO_16BIT,  # Qwen TTS 只支持 24kHz 输出
+            response_format=AudioFormat.PCM_24000HZ_MONO_16BIT,
             sample_rate=16000,
             mode='commit',
         )
-        logger.info(f"QwenTTS 初始化完成: model={self.model}, voice={self.voice}")
+        self._connected = True
+
+    def _disconnect(self):
+        self._connected = False
+        self._tts_client.close()
+        self._tts_client.thread.join(timeout=1)
 
     # ========================== 核心方法 ==========================
 
@@ -123,31 +131,34 @@ class QwenTTS(BaseTTS):
 
         ref_file = textevent.get('tts', {}).get('ref_file',self.voice)
 
-        # 重置状态
-        self._remainder = np.array([], dtype=np.float32)
-        self._first_chunk = True
-        self._current_text = text
-        self._current_textevent = textevent
-        self._response_event.clear()
-
         try:
-            #logger.info(f"QwenTTS 发送文本: {text[:80]}...")
-            if ref_file != self.voice:
-                logger.info(f'ref_file:{ref_file},self.voice:{self.voice}')
-                self.voice=ref_file
-                self._tts_client.close()
-                self._tts_client.connect()
-                self._tts_client.update_session(
-                    voice=self.voice,
-                    response_format=AudioFormat.PCM_24000HZ_MONO_16BIT,  # Qwen TTS 只支持 24kHz 输出
-                    sample_rate=16000,
-                    mode='commit',
-                )
+            if ref_file != self.voice and self._connected:
+                self._disconnect()
+            if not self._connected:
+                # The old socket's callbacks must finish before replacing the sentence metadata.
+                self._tts_client.thread.join(timeout=1)
+                if self._tts_client.thread.is_alive():
+                    raise TimeoutError('Qwen TTS socket is still closing')
+                self.voice = ref_file
+                self._connect()
+            if self.state != State.RUNNING:
+                return
+
+            self._remainder = np.array([], dtype=np.float32)
+            self._first_chunk = True
+            self._current_text = text
+            self._current_textevent = textevent
+            self._response_event.clear()
             self._tts_client.append_text(text)
             self._tts_client.commit()
 
-            # 等待 response.done（音频在回调中流式处理）
-            self._response_event.wait(timeout=60)
+            deadline = time.monotonic() + 60
+            while not self._response_event.wait(timeout=0.05):
+                if self.state != State.RUNNING or time.monotonic() >= deadline:
+                    self._response_event.set()
+                    self._disconnect()
+                    break
+            self._flush_remainder()
 
             t_end = time.perf_counter()
             logger.info(f"QwenTTS 合成完成，耗时: {t_end - t_start:.2f}s")
@@ -215,5 +226,6 @@ class QwenTTS(BaseTTS):
         self.parent.put_audio_frame(np.zeros(self.chunk, np.float32), eventpoint)
 
     def stop_tts(self):
-        self._tts_client.close()
+        if self._connected:
+            self._disconnect()
         logger.info("QwenTTS 已关闭")

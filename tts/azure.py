@@ -45,6 +45,7 @@ class AzureTTS(BaseTTS):
         self._cur_textevent = {}
         self._first = True       # 是否尚未发送 start 事件
         self._ended = False      # 是否已发送 end 事件 (防止重复)
+        self._stop_synthesis = None
         self._t_start = None     # 首块延迟计时
 
         logger.info(f"AzureTTS init: voice={self.voice}")
@@ -62,12 +63,15 @@ class AzureTTS(BaseTTS):
         self._cur_textevent = textevent
         self._first = True
         self._ended = False
+        self._stop_synthesis = None
         self._t_start = time.perf_counter()
 
         logger.info(f"AzureTTS synthesize: voice={voice} text={msg_text[:60]}...")
 
         try:
-            result = self.speech_synthesizer.speak_text(msg_text) 
+            result = self.speech_synthesizer.speak_text(msg_text)
+            if self._stop_synthesis is not None:
+                self._stop_synthesis.get()
 
             # # 延迟指标
             # fb_latency = int(result.properties.get_property(
@@ -93,6 +97,9 @@ class AzureTTS(BaseTTS):
             return
         if self.state != State.RUNNING:
             self.audio_buffer = b''
+            if not self._ended:
+                self._ended = True
+                self._stop_synthesis = self.speech_synthesizer.stop_speaking_async()
             return
 
         data = evt.result.audio_data
@@ -101,7 +108,7 @@ class AzureTTS(BaseTTS):
 
         self.audio_buffer += data
         chunk_bytes = self.chunk * 2  # 320 samples * 2 bytes (int16)
-        while len(self.audio_buffer) >= chunk_bytes:
+        while len(self.audio_buffer) >= chunk_bytes and self.state == State.RUNNING:
             raw = self.audio_buffer[:chunk_bytes]
             self.audio_buffer = self.audio_buffer[chunk_bytes:]
 

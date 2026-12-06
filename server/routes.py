@@ -76,7 +76,7 @@ async def human(request):
         if params.get('interrupt'):
             avatar_session.flush_talk()
 
-        datainfo = {}
+        datainfo = {'_epoch': avatar_session.epoch}
         if params.get('tts'):  # tts 参数透传（voice, emotion 等）
             datainfo['tts'] = params.get('tts')
 
@@ -118,11 +118,10 @@ async def humanaudio(request):
         fileobj = form["file"]
         filebytes = fileobj.file.read()
 
-        datainfo = {}
-
         avatar_session = get_session(request, sessionid)
         if avatar_session is None:
             return json_error("session not found")
+        datainfo = {'_epoch': avatar_session.epoch}
         # 解码/重采样耗时与音频时长相关，放到默认线程池执行，避免阻塞事件循环；
         # 同一会话串行、跨会话并行
         loop = asyncio.get_event_loop()
