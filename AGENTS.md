@@ -20,7 +20,7 @@ Each session is one `BaseAvatar` in `avatars/base_avatar.py`. A TTS plugin in `t
 The orchestrator's LiveTalking renderer depends on the endpoints below. Change an endpoint only together with that renderer.
 
 - Existing endpoints: `POST /human`, `POST /humanaudio`, `POST /interrupt_talk`, `POST /set_audiotype`, and `GET /sse`, which emits sentence `start` and `end` events at handoff.
-- Planned endpoints: `WS /ws/audio` for streaming PCM in, and `GET /actions` with `POST /action` for pre-made clips with lip sync.
+- `WS /ws/audio` streams PCM in, with JSON `begin`, `end`, and `interrupt` messages in order on the same socket. `GET /actions` and `POST /action` play pre-made clips with lip sync.
 
 ## Run and test
 
