@@ -205,6 +205,10 @@ async def ws_audio(request):
                         frames, pending = _rechunk_pcm(pending, end=True)
                         send_frames(frames, end=True)
                     sentence = None
+                case {'type': 'interrupt'}:
+                    # In message order, so a begin sent before it is always flushed.
+                    avatar.flush_talk()
+                    sentence = None
                 case _:
                     await ws.close(code=1008, message=b'invalid audio message')
                     break

@@ -156,3 +156,28 @@ class WSAudioTest(unittest.IsolatedAsyncioTestCase):
                     await ws.send_json(dict(type='end', id=data['id']))
                     close = await ws.receive(timeout=1)
                     self.assertEqual((close.type, close.data), (WSMsgType.CLOSE, 1008))
+
+    async def test_ws_interrupt_flushes_its_sentence_in_message_order(self):
+        avatar = avatar_session()
+        messages = Queue()
+        avatar.add_msgqueue(messages)
+        app = web.Application()
+        setup_routes(app)
+        old, new = b'\x01\x10' * 1600, b'\x02\x20' * 640
+        with (patch.object(session_manager, 'sessions', {'test': avatar}), patch.object(logger, 'info')):
+            async with TestClient(TestServer(app)) as client:
+                async with client.ws_connect('/ws/audio?sessionid=test', autoping=False) as ws:
+                    await ws.send_json(dict(type='begin', id=1, text='old', action=None))
+                    await ws.send_bytes(old)
+                    await ws.send_json(dict(type='interrupt'))
+                    await ws.send_json(dict(type='begin', id=2, text='new', action=None))
+                    await ws.send_bytes(new)
+                    await ws.send_json(dict(type='end', id=2))
+                    await ws.ping(b'drain')
+                    pong = await ws.receive(timeout=1)
+                    self.assertEqual((pong.type, pong.data), (WSMsgType.PONG, b'drain'))
+        frames = [avatar.asr.queue.get_nowait() for _ in range(avatar.asr.queue.qsize())]
+        played = b''.join((avatar.handoff_audio(frame.data, frame.userdata) * 32768).astype('<i2').tobytes()
+                          for frame in frames)
+        self.assertEqual(played, new)
+        self.assertEqual([(e['id'], e['status']) for e in sse_events(messages)], [(2, 'start'), (2, 'end')])
