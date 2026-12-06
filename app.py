@@ -97,6 +97,7 @@ def build_avatar_session(sessionid:str, params:dict)->BaseAvatar:
         opt_this.customopt = json.loads(custom_config)
 
     avatar_session = registry.create("avatar", opt.model, opt=opt_this, model=model, avatar=avatar_this)
+    avatar_session.load_actions(load_avatar)
     return avatar_session
 
 async def offer(request):

@@ -28,6 +28,7 @@ import time
 import cv2
 import glob
 import pickle
+from itertools import groupby
 
 import queue
 from queue import Queue
@@ -37,7 +38,7 @@ import torch.multiprocessing as mp
 from avatars.audio_features.hubert import HubertASR
 import asyncio
 from av import AudioFrame, VideoFrame
-from avatars.base_avatar import BaseAvatar
+from avatars.base_avatar import AvatarAssets, BaseAvatar
 
 from tqdm import tqdm
 
@@ -48,7 +49,7 @@ from torch.utils.data import DataLoader
 from avatars.ultralight.unet import Model
 from avatars.ultralight.audio2feature import Audio2Feature
 from utils.logger import logger
-from utils.image import read_imgs, mirror_index
+from utils.image import read_imgs
 from utils.device import initialize_device
 from registry import register
 
@@ -78,13 +79,13 @@ def load_avatar(avatar_id):
     input_face_list = sorted(input_face_list, key=lambda x: int(os.path.splitext(os.path.basename(x))[0]))
     face_list_cycle = read_imgs(input_face_list)
 
-    return model.eval(),frame_list_cycle,face_list_cycle,coord_list_cycle
+    return AvatarAssets(frame_list_cycle, face_list_cycle, coord_list_cycle, model=model.eval())
 
 
 @torch.no_grad()
 def warm_up(batch_size,avatar,modelres):
     logger.info('warmup model...')
-    model,_,_,_ = avatar
+    model = avatar.model
     img_batch = torch.ones(batch_size, 6, modelres, modelres).to(device)
     mel_batch = torch.ones(batch_size, 16, 32, 32).to(device)
     model(img_batch, mel_batch)
@@ -126,7 +127,7 @@ def warm_up(batch_size,avatar,modelres):
 class LightReal(BaseAvatar):
     @torch.no_grad()
     def __init__(self, opt, model, avatar):
-        super().__init__(opt)
+        super().__init__(opt, avatar)
 
         #self.fps = opt.fps # 20 ms per frame
         
@@ -135,20 +136,23 @@ class LightReal(BaseAvatar):
         # self.res_frame_queue = Queue(self.batch_size*2)
 
         audio_processor,_ = model
-        self.model,self.frame_list_cycle,self.face_list_cycle,self.coord_list_cycle = avatar
-
         self.asr = HubertASR(opt,self,audio_processor,audio_feat_length=[4,4])
         self.asr.warm_up()
 
-    def inference_batch(self, index, audiofeat_batch):
-        # 这里的 index 是针对当前 avatar 的索引
-        # 返回一个 batch 的推理结果，batch 大小由 self.batch_size 决定
-        length = len(self.face_list_cycle)
+    def inference_batch(self, frames, audiofeat_batch):
+        # Only UltraLight stores a checkpoint per avatar.
+        predictions = []
+        for model, group in groupby(zip(frames, audiofeat_batch, strict=True),
+                                    key=lambda pair: pair[0].assets.model):
+            selections, features = zip(*group)
+            predictions.extend(self._infer_with_model(model, selections, features))
+        return predictions
+
+    def _infer_with_model(self, model, frames, audiofeat_batch):
         img_batch = []
 
-        for i in range(self.batch_size):
-            idx = mirror_index(length, index + i)
-            crop_img = self.face_list_cycle[idx]
+        for frame in frames:
+            crop_img = frame.assets.inputs[frame.index]
             img_real_ex = crop_img[4:164, 4:164].copy()
             img_real_ex_ori = img_real_ex.copy()
             img_masked = cv2.rectangle(img_real_ex_ori,(5,5,150,145),(0,0,0),-1)
@@ -166,16 +170,17 @@ class LightReal(BaseAvatar):
         img_batch = torch.stack(img_batch).squeeze(1)
 
         with torch.no_grad():
-            pred = self.model(img_batch.cuda(), audiofeat_batch.cuda())
+            pred = model(img_batch.cuda(), audiofeat_batch.cuda())
         pred = pred.cpu().numpy().transpose(0, 2, 3, 1) * 255.
         return pred
     
-    def paste_back_frame(self,pred_frame,idx:int):
-        bbox = self.coord_list_cycle[idx]
-        combine_frame = self.frame_list_cycle[idx].copy()
+    def paste_back_frame(self, pred_frame, frame):
+        assets, idx, _ = frame
+        bbox = assets.coords[idx]
+        combine_frame = assets.frames[idx].copy()
         x1, y1, x2, y2 = bbox
 
-        crop_img = self.face_list_cycle[idx]
+        crop_img = assets.inputs[idx]
         crop_img_ori = crop_img.copy()
 
         crop_img_ori[4:164, 4:164] = pred_frame.astype(np.uint8)

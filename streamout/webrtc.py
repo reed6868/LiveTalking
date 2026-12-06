@@ -24,9 +24,9 @@ class WebRTCOutput(BaseOutput):
         """WebRTC 输出由 rtc_manager 管理，此处无需额外启动"""
         pass
 
-    def push_video_frame(self, frame) -> None:
+    def push_video_frame(self, frame, action=None) -> None:
         if self._player:
-            self._player.push_video(frame)
+            self._player.push_video(frame, action)
 
     def push_audio_frame(self, frame, eventpoint=None) -> None:
         if self._player:

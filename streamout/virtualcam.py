@@ -6,6 +6,7 @@ import queue
 import threading
 import time
 
+import cv2
 import numpy as np
 from streamout.base_output import BaseOutput
 from registry import register
@@ -110,9 +111,9 @@ class VirtualCamOutput(BaseOutput):
         while not self._quit_event.is_set():
             # 取下一帧；没有新帧时沿用上一帧，保证输出节奏不中断
             try:
-                frame = self._video_queue.get_nowait()
+                frame, action = self._video_queue.get_nowait()
             except queue.Empty:
-                frame = None
+                frame, action = None, None
 
             if frame is not None:
                 if self._cam is None:
@@ -135,7 +136,10 @@ class VirtualCamOutput(BaseOutput):
             if self._quit_event.is_set():
                 break
             try:
-                self._cam.send(self._last_frame_rgb)
+                if action is None:
+                    self._cam.send(self._last_frame_rgb)
+                else:
+                    self.parent.handoff_video(self._last_frame_rgb, action, self._cam.send)
             except Exception as e:
                 logger.error(f"[VirtualCam] send failed: {e}")
                 break
@@ -177,7 +181,7 @@ class VirtualCamOutput(BaseOutput):
         self._audio_thread = threading.Thread(target=self._play_audio_loop, daemon=True, name="pyaudio_stream")
         self._audio_thread.start()
 
-    def push_video_frame(self, frame) -> None:
+    def push_video_frame(self, frame, action=None) -> None:
         if not isinstance(frame, np.ndarray) or self._video_queue is None:
             return
 
@@ -190,8 +194,17 @@ class VirtualCamOutput(BaseOutput):
             self.src_framecount = 0
             self.src_totaltime = 0
 
+        if self.parent is not None and self.parent.actions:
+            while self._video_thread.is_alive() and not self.parent.quit_event.is_set():
+                try:
+                    self._video_queue.put((frame, action), timeout=0.04)
+                    return
+                except queue.Full:
+                    continue
+            return
+
         try:
-            self._video_queue.put_nowait(frame)
+            self._video_queue.put_nowait((frame, action))
         except queue.Full:
             # 输出端长时间不消费（如虚拟摄像头后端卡顿）：丢弃最旧帧，保证引擎不被阻塞
             try:
@@ -199,7 +212,7 @@ class VirtualCamOutput(BaseOutput):
             except queue.Empty:
                 pass
             try:
-                self._video_queue.put_nowait(frame)
+                self._video_queue.put_nowait((frame, action))
             except queue.Full:
                 pass
 

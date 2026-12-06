@@ -27,6 +27,7 @@ import time
 import cv2
 import glob
 import queue
+from pathlib import Path
 from queue import Queue
 from threading import Thread, Event, Lock
 from io import BytesIO
@@ -38,6 +39,7 @@ import importlib
 import registry
 
 from dataclasses import dataclass, field
+from typing import NamedTuple
 
 from av import AudioFrame, VideoFrame
 from fractions import Fraction
@@ -57,9 +59,27 @@ class AudioFrameData:
     type: int = 0  # 默认值
     userdata: dict = field(default_factory=dict)
 
+class AvatarAssets(NamedTuple):
+    frames: list
+    inputs: list
+    coords: list
+    masks: list | None = None
+    mask_coords: list | None = None
+    model: object = None
+
+
+class AvatarFrame(NamedTuple):
+    assets: AvatarAssets
+    index: int
+    action_name: str | None = None
+
+
 class BaseAvatar:
-    def __init__(self, opt):
+    def __init__(self, opt, avatar):
         self.opt = opt
+        self.avatar = avatar
+        self.actions = {}
+        self._action_requests = Queue()
         self.sample_rate = 16000
         self.chunk = self.sample_rate // (opt.fps*2) # 320 samples per chunk (20ms)
         self.sessionid = self.opt.sessionid
@@ -128,6 +148,30 @@ class BaseAvatar:
         if hasattr(self, 'tts'):
             self.tts.put_msg_txt(msg, datainfo)
     
+    def load_actions(self, load_avatar):
+        root = Path(f'./data/avatars/{self.opt.avatar_id}/actions')
+        if not root.is_dir():
+            return
+        for path in sorted(root.iterdir()):
+            if not path.is_dir():
+                continue
+            clip = load_avatar(f'{self.opt.avatar_id}/actions/{path.name}')
+            streams = (clip.inputs, clip.coords, clip.masks, clip.mask_coords)
+            if (
+                not clip.frames
+                or any(len(stream) != len(clip.frames) for stream in streams if stream is not None)
+                or any(frame is None or frame.shape != self.avatar.frames[0].shape for frame in clip.frames)
+                or any(face is None or face.shape != self.avatar.inputs[0].shape for face in clip.inputs)
+            ):
+                raise ValueError(f'Incompatible action clip: {path}')
+            self.actions[path.name] = clip
+
+    def request_action(self, name, epoch=None):
+        if not isinstance(name, str) or name not in self.actions:
+            return False
+        self._action_requests.put((name, epoch))
+        return True
+
     def put_audio_frame(self, audio_chunk:NDArray[np.float32], datainfo:dict={}): # 16khz 20ms pcm
         datainfo = dict(datainfo, _epoch=datainfo.get('_epoch', self.epoch))
         if hasattr(self, 'asr') and datainfo['_epoch'] == self.epoch:
@@ -236,6 +280,15 @@ class BaseAvatar:
                     self.notify({**start, **eventpoint, 'status': 'end'})
             return result
 
+    def handoff_video(self, frame, action: AvatarFrame | None, write=None):
+        result = write(frame) if write else frame
+        if action is not None:
+            if action.index == 0:
+                self.notify({'status': 'action_start', 'name': action.action_name})
+            if action.index == len(action.assets.frames) - 1:
+                self.notify({'status': 'action_end', 'name': action.action_name})
+        return result
+
     def notify(self, eventpoint:dict):
         eventpoint = {k: v for k, v in eventpoint.items()
                       if k not in ('_epoch', '_sentence', '_ends_sentence')}
@@ -320,6 +373,9 @@ class BaseAvatar:
         self.custom_audio_index[audiotype] += self.chunk
         if self.custom_audio_index[audiotype] >= self.custom_audio_cycle[audiotype].shape[0]:
             self.custom_audiotype = 1
+        if len(stream) < self.chunk:
+            padding = np.zeros((self.chunk - len(stream), *stream.shape[1:]), dtype=stream.dtype)
+            stream = np.concatenate((stream, padding))
         return stream
     
     def set_custom_state(self, audiotype, reinit=True):
@@ -332,14 +388,10 @@ class BaseAvatar:
             self.custom_index[audiotype] = 0
 
     # ========================== 核心渲染及 Pipeline 桥接 ==========================
-    def get_avatar_length(self):
-        if hasattr(self, 'frame_list_cycle'):
-            return len(self.frame_list_cycle)
-        return 1
-        
     def inference(self, quit_event):
-        length = self.get_avatar_length()
+        length = len(self.avatar.frames)
         index = 0
+        action = None
         count = 0
         counttime = 0
         last_speaking = False
@@ -366,27 +418,50 @@ class BaseAvatar:
              # 检测状态变化
             current_speaking = not is_all_silence
 
-            if is_all_silence: #全为静音数据，只需要取fullimg，不需要推理
-                for i in range(self.batch_size):
-                    idx = mirror_index(length, index)
-                    self.res_frame_queue.put((None, audio_frames[i*2:i*2+2], idx))
-                    index = index + 1
+            if current_speaking and not last_speaking and self.custom_index.get(1) is not None:
+                index = 0
+
+            pairs = [audio_frames[i:i+2] for i in range(0, len(audio_frames), 2)]
+            selections = []
+            for pair in pairs:
+                for frame in pair:
+                    event = frame.userdata
+                    if frame.type == 0 and event.get('status') == 'start' and 'action' in event:
+                        bound_epoch = event.get('_epoch', epoch)
+                        if bound_epoch == self.epoch:
+                            self.request_action(event['action'], bound_epoch)
+                while action is None and self.actions:
+                    try:
+                        name, bound_epoch = self._action_requests.get_nowait()
+                    except queue.Empty:
+                        break
+                    if bound_epoch is None or bound_epoch == self.epoch:
+                        action = AvatarFrame(self.actions[name], 0, name)
+                if action is None:
+                    selections.append(AvatarFrame(self.avatar, mirror_index(length, index)))
+                    index += 1
+                else:
+                    selections.append(action)
+                    next_index = action.index + 1
+                    if next_index == len(action.assets.frames):
+                        action = None
+                        index = 0
+                    else:
+                        action = AvatarFrame(action.assets, next_index, action.action_name)
+
+            if is_all_silence:
+                pred = [None] * self.batch_size
             else:
-                if current_speaking and not last_speaking and self.custom_index.get(1) is not None: #从静音到说话切换,并且有自定义静态视频
-                    index = 0
                 t = time.perf_counter()
-
-                pred = self.inference_batch(index, audiofeat_batch)
-
+                pred = self.inference_batch(selections, audiofeat_batch)
                 counttime += (time.perf_counter() - t)
                 count += self.batch_size
                 if count >= 100:
                     logger.info(f"------actual avg infer fps:{count/counttime:.4f}")
                     count = 0
                     counttime = 0
-                for i, res_frame in enumerate(pred):
-                    self.res_frame_queue.put((res_frame, audio_frames[i*2:i*2+2], mirror_index(length, index)))
-                    index = index + 1
+            for result, pair, selection in zip(pred, pairs, selections, strict=True):
+                self.res_frame_queue.put((result, pair, selection))
                     
             if current_speaking != last_speaking:
                 logger.info(f"inference 状态切换：{'说话' if last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
@@ -408,7 +483,7 @@ class BaseAvatar:
         while not quit_event.is_set():
             try:
                 audio_frames: list[AudioFrameData]
-                res_frame,audio_frames,idx = self.res_frame_queue.get(block=True, timeout=1)
+                res_frame, audio_frames, selection = self.res_frame_queue.get(block=True, timeout=1)
             except queue.Empty:
                 continue
             
@@ -420,15 +495,16 @@ class BaseAvatar:
                 _transition_start = time.time()
             _last_speaking = current_speaking
 
+            action = selection if selection.action_name is not None else None
             if not current_speaking: #全为静音数据，只需要取fullimg
                 self.speaking = False
                 audiotype = 1 if stale_audio else audio_frames[0].type
-                if self.custom_index.get(audiotype) is not None: #有自定义视频
+                if action is None and self.custom_index.get(audiotype) is not None:
                     mirindex = mirror_index(len(self.custom_img_cycle[audiotype]),self.custom_index[audiotype])
                     target_frame = self.custom_img_cycle[audiotype][mirindex]
                     self.custom_index[audiotype] += 1
                 else:
-                    target_frame = self.frame_list_cycle[idx]
+                    target_frame = selection.assets.frames[selection.index].copy()
                 
                 if enable_transition:
                     # 说话→静音过渡
@@ -444,10 +520,10 @@ class BaseAvatar:
             else:
                 self.speaking = True
                 try:
-                    current_frame = self.paste_back_frame(res_frame,idx)
+                    current_frame = self.paste_back_frame(res_frame, selection)
                 except Exception as e:
                     logger.warning(f"paste_back_frame error: {e}")
-                    continue
+                    current_frame = selection.assets.frames[selection.index].copy()
                 if enable_transition:
                     # 静音→说话过渡
                     if time.time() - _transition_start < _transition_duration and _last_silent_frame is not None:
@@ -463,7 +539,7 @@ class BaseAvatar:
             cv2.putText(combine_frame, "LiveTalking", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (128,128,128), 1)
             
             # 使用统一输出接口推送视频帧
-            self.output.push_video_frame(combine_frame)
+            self.output.push_video_frame(combine_frame, action)
             self.record_video_data(combine_frame)
 
             for audio_frame in audio_frames:

@@ -68,7 +68,7 @@ class RTMPOutput(BaseOutput):
         self._totalframe=0
         logger.info(f"RTMP output started via python_rtmpstream: {self.push_url} with resolution {frame_width}x{frame_height}")
 
-    def push_video_frame(self, frame) -> None:
+    def push_video_frame(self, frame, action=None) -> None:
         if isinstance(frame, np.ndarray):
             if self._streamer is None:
                 self.height, self.width = frame.shape[:2]
@@ -82,7 +82,10 @@ class RTMPOutput(BaseOutput):
             import cv2
             # Convert BGR (OpenCV) to RGB since Streamer expects RGB memory layout
             rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            self._streamer.stream_frame(rgb_frame)
+            if action is None:
+                self._streamer.stream_frame(rgb_frame)
+            else:
+                self.parent.handoff_video(rgb_frame, action, self._streamer.stream_frame)
 
             delay = self._starttime+self._totalframe*0.04-time.perf_counter() #40ms
             if delay > 0:

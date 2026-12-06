@@ -150,6 +150,8 @@ class PlayerStreamTrack(MediaStreamTrack):
                 mylogger.info(f"------actual avg final fps:{self.framecount/self.totaltime:.4f}")
                 self.framecount = 0
                 self.totaltime=0
+        if eventpoint is not None:
+            return self._player.handoff_video(frame, eventpoint)
         return frame
     
     def stop(self):
@@ -194,10 +196,10 @@ class HumanPlayer:
         if hasattr(self.__container, 'output'):
             self.__container.output._player = self
 
-    def push_video(self, frame):
+    def push_video(self, frame, action=None):
         from av import VideoFrame
         new_frame = VideoFrame.from_ndarray(frame, format="bgr24")
-        self._enqueue(self.__video, new_frame, None)
+        self._enqueue(self.__video, new_frame, action)
 
     def push_audio(self, frame, eventpoint=None):
         from av import AudioFrame
@@ -216,6 +218,9 @@ class HumanPlayer:
 
     def get_buffer_size(self) -> int:
         return self.__video._queue.qsize()
+
+    def handoff_video(self, frame, action):
+        return self.__container.handoff_video(frame, action)
 
     def handoff_audio(self, frame, eventpoint):
         return self.__container.handoff_audio(frame, eventpoint, silence=_silence_audio)
