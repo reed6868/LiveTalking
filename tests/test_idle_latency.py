@@ -41,7 +41,7 @@ def fake_session(asr, batch_size, infer_s, l=10, r=10):
     return avatar
 
 
-async def first_speech_latency(avatar, idle_s, send, video=None):
+async def first_speech_latency(avatar, lead_in, send, video=None):
     """Seconds from send() to the first non-silent audio frame returned by the WebRTC track,
     and the longest a video frame was held past its slot in between."""
     player = HumanPlayer(avatar)
@@ -71,7 +71,7 @@ async def first_speech_latency(avatar, idle_s, send, video=None):
     video_task = asyncio.create_task(pull_video())
     audio = asyncio.create_task(first_speech())
     try:
-        await asyncio.sleep(idle_s)
+        await lead_in
         t0 = time.perf_counter()
         await send()
         sent.set()
@@ -85,21 +85,29 @@ async def first_speech_latency(avatar, idle_s, send, video=None):
 
 
 class IdleLatencyTest(unittest.IsolatedAsyncioTestCase):
-    async def test_first_speech_waits_at_most_one_batch_after_idle(self):
+    async def test_first_speech_waits_at_most_one_batch_after_idle_or_interrupt(self):
         rng = random.Random(51)
         cases = [dict(batch_size=batch_size, r=rng.choice((0, 2, 4)), infer_s=rng.uniform(0, .8) * batch_size * .04,
-                      idle_s=rng.uniform(0, .3), length=rng.randint(1, 30))
-                 for batch_size in (rng.randint(1, 4) for _ in range(8))]
+                      idle_s=rng.uniform(0, .3), length=rng.randint(1, 30), interrupt=i % 2 == 1)
+                 for i, batch_size in enumerate(rng.randint(1, 4) for _ in range(12))]
 
         async def check(case, avatar):
             async def send():
                 for _ in range(case['length']):
                     avatar.put_audio_frame(np.full(avatar.chunk, .5, dtype=np.float32), {})
 
+            async def interrupt_talk():
+                for _ in range(100):
+                    avatar.put_audio_frame(np.full(avatar.chunk, .25, dtype=np.float32), {})
+                await asyncio.sleep(case['idle_s'])
+                avatar.flush_talk()
+
             video = []
-            latency, _ = await first_speech_latency(avatar, case['idle_s'], send, video)
-            # The feature window's right context (r audio frames) delays audio by design.
-            bound = case['batch_size'] * .04 + case['infer_s'] + case['r'] * .02 + .1
+            lead_in = interrupt_talk() if case['interrupt'] else asyncio.sleep(case['idle_s'])
+            latency, _ = await first_speech_latency(avatar, lead_in, send, video)
+            # The feature window's right context (r audio frames) delays audio by design. The 150 ms is
+            # three 40 ms frames (the gate's margin, the frame being paced, the pacing phase) plus jitter.
+            bound = case['batch_size'] * .04 + case['infer_s'] + case['r'] * .02 + .15
             self.assertLess(latency, bound, case)
             self.assertEqual(video, [mirror_index(5, i) for i in range(len(video))], case)
 
@@ -109,7 +117,7 @@ class IdleLatencyTest(unittest.IsolatedAsyncioTestCase):
             await asyncio.gather(*map(check, cases, avatars))
 
 
-async def bench(model, trials=5, idle_s=10.0):
+async def bench(model='wav2lip', trials=5, mode='idle'):
     from aiohttp.test_utils import TestClient, TestServer
     from aiohttp import web
     from server.routes import session_manager, setup_routes
@@ -128,21 +136,31 @@ async def bench(model, trials=5, idle_s=10.0):
     async with TestClient(TestServer(app)) as client:
         for trial in range(trials):
             avatar = fake_session(asr, 16, infer_s)
-            pcm = np.full(16000, 1000, dtype='<i2').tobytes()
 
-            async def send():
-                await ws.send_json(dict(type='begin', id=trial, text='hello', action=None))
+            async def say(ident, seconds):
+                pcm = np.full(16000 * seconds, 1000, dtype='<i2').tobytes()
+                await ws.send_json(dict(type='begin', id=ident, text='hello', action=None))
                 for i in range(0, len(pcm), 3200):
                     await ws.send_bytes(pcm[i:i + 3200])
-                await ws.send_json(dict(type='end', id=trial))
+                await ws.send_json(dict(type='end', id=ident))
 
+            async def interrupt_product_talk():
+                await asyncio.sleep(1)
+                await say('product', 8)
+                await asyncio.sleep(2 + rng.random() * 0.64)
+                epoch = avatar.epoch
+                await ws.send_json(dict(type='interrupt'))
+                while avatar.epoch == epoch:  # the server has handled it before the reply's first packet
+                    await asyncio.sleep(.001)
+
+            lead_in = interrupt_product_talk() if mode == 'interrupt' else asyncio.sleep(10 + rng.random() * 0.64)
             with patch.object(session_manager, 'sessions', {'latency': avatar}):
                 async with client.ws_connect('/ws/audio?sessionid=latency') as ws:
-                    latency, held = await first_speech_latency(avatar, idle_s + rng.random() * 0.64, send)
+                    latency, held = await first_speech_latency(avatar, lead_in, lambda: say(trial, 1))
             results.append(latency)
             holds.append(held)
-            print(f'{model} trial {trial}: {latency * 1000:.0f} ms, video held {held * 1000:.0f} ms', flush=True)
-    print(f'{model} batch_size=16 infer={infer_s}s: min {min(results) * 1000:.0f} '
+            print(f'{model} {mode} trial {trial}: {latency * 1000:.0f} ms, video held {held * 1000:.0f} ms', flush=True)
+    print(f'{model} {mode} batch_size=16 infer={infer_s}s: min {min(results) * 1000:.0f} '
           f'median {sorted(results)[len(results) // 2] * 1000:.0f} max {max(results) * 1000:.0f} ms, '
           f'longest hold {max(holds) * 1000:.0f} ms')
 
@@ -150,5 +168,4 @@ async def bench(model, trials=5, idle_s=10.0):
 if __name__ == '__main__':
     import logging
     logging.disable(logging.INFO)
-    asyncio.run(bench(sys.argv[1] if len(sys.argv) > 1 else 'wav2lip',
-                      int(sys.argv[2]) if len(sys.argv) > 2 else 5))
+    asyncio.run(bench(*sys.argv[1:2], *map(int, sys.argv[2:3]), *sys.argv[3:4]))

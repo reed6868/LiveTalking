@@ -456,8 +456,9 @@ class BaseAvatar:
             else:
                 t = time.perf_counter()
                 pred = self.inference_batch(selections, audiofeat_batch)
-                self.infer_time = time.perf_counter() - t
-                counttime += self.infer_time
+                infer_time = time.perf_counter() - t
+                counttime += infer_time
+                self.infer_time = max(infer_time, self.infer_time * 0.9)  # slow decay covers jitter
                 count += self.batch_size
                 if count >= 100:
                     logger.info(f"------actual avg infer fps:{count/counttime:.4f}")
@@ -581,10 +582,12 @@ class BaseAvatar:
         generated = 0
         while not quit_event.is_set(): 
             t = time.perf_counter()
-            # Make silence just in time: silence queued ahead of the output delays the next sentence.
-            # Keep enough ahead to cover a speech batch's inference, so speech never starts late.
+            # Generate just in time: frames queued ahead of the output delay the next sentence, and the
+            # reply after an interrupt. Keep enough ahead to cover collecting and inferring one batch;
+            # BaseASR.get_audio_frame waits 10 ms for each frame not queued yet.
             ahead = generated - self.sent_frames + self.output.get_buffer_size()
-            if self.asr.queue.empty() and ahead > self.batch_size // 2 + 1 + self.infer_time * self.opt.fps:
+            collect = max(0, 2 * self.batch_size - self.asr.queue.qsize()) * 0.01
+            if ahead > 1 + (collect + self.infer_time) * self.opt.fps:
                 quit_event.wait(0.005)
                 continue
             self.asr.run_step()
