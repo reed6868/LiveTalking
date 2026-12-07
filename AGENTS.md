@@ -28,5 +28,6 @@ The orchestrator's LiveTalking renderer depends on the endpoints below. Change a
 - This machine's GPU, a GeForce GT 625, cannot run current PyTorch. Unit tests run here. Rendering runs on a GPU host.
 - Download `wav2lip.pth` and the `wav2lip256_avatar1` avatar as `README.md` section 2.1 describes. Neither is in git.
 - Run the server with `python app.py --transport webrtc --model wav2lip --avatar_id wav2lip256_avatar1`, then open `http://<host>:8010/index.html`.
+- For live commerce with MuseTalk on an RTX 4090, start with `--batch_size 8`. First audio waits for one batch of audio, which spans 320 ms for eight video frames. Inference at batch size 8 runs at about 2.5× real time.
 - Run the tests with `python -m unittest discover -s tests`.
 - Write code, comments, commits, and docs in English.

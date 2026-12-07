@@ -123,6 +123,7 @@ Linux CUDA 环境搭建参考: <https://zhuanlan.zhihu.com/p/674972886>
 python app.py --transport webrtc --model wav2lip --avatar_id wav2lip256_avatar1
 ```
 
+For live commerce with MuseTalk on an RTX 4090, start with `--batch_size 8`. First audio waits for one batch of audio, which spans 320 ms for eight video frames. Inference at batch size 8 runs at about 2.5× real time. With PCM paced in real time over `WS /ws/audio` for 10 rounds per setting, median first-audio latency at handoff was 969 ms at batch size 16, 649 ms at 8, and 496 ms at 4.
 
 >  **注意**: 服务端需开放端口 TCP:8010, UDP:1-65536  
 
