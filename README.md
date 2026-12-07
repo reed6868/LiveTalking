@@ -114,7 +114,7 @@ Linux CUDA 环境搭建参考: <https://zhuanlan.zhihu.com/p/674972886>
 1. 将 `wav2lip256.pth` 拷贝到项目的 `models/` 目录下，重命名为 `wav2lip.pth`
 2. 将 `wav2lip256_avatar1.tar.gz` 解压后整个文件夹拷贝到 `data/avatars/` 目录下
 
-- For MuseTalk avatar generation, place the VAE weights in `models/sd-vae-ft-mse/` and run `pip install 'setuptools<81'` so `face_recognition_models` can import `pkg_resources`.
+- For MuseTalk avatar generation, place the `stabilityai/sd-vae-ft-mse` weights in `models/sd-vae/` and run `pip install 'setuptools<81'` so `face_recognition_models` can import `pkg_resources`.
 - When all MuseTalk weights are local and Hugging Face is unreachable, set `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` before generating an avatar or running the server.
 
 ### 2.2 启动服务
