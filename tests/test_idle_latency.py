@@ -3,14 +3,20 @@ import random
 import sys
 import time
 import unittest
+from heapq import heappop, heappush
+from itertools import count
+from queue import Queue
 from threading import Event, Thread
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 
+from avatars import base_avatar
+from avatars.audio_features import base_asr
 from avatars.audio_features.base_asr import BaseASR
 from avatars.base_avatar import AvatarAssets, BaseAvatar
+from server import webrtc
 from server.webrtc import VIDEO_PTIME, HumanPlayer
 from utils.image import mirror_index
 from utils.logger import logger
@@ -23,7 +29,7 @@ class FakeASR(BaseASR):
         self.feat_queue.put([None] * self.batch_size)
 
 
-def fake_session(asr, batch_size, infer_s, l=10, r=10):
+def fake_session(asr, batch_size, infer_s, l=10, r=10, sleep=time.sleep):
     opt = SimpleNamespace(fps=25, batch_size=batch_size, l=l, r=r, sessionid='latency',
                           tts='edgetts', transport='webrtc', REF_FILE=None)
     frames = [np.full((32, 32, 3), i, dtype=np.uint8) for i in range(5)]
@@ -32,7 +38,7 @@ def fake_session(asr, batch_size, infer_s, l=10, r=10):
     avatar.asr.warm_up()
 
     def inference_batch(selections, features):
-        time.sleep(infer_s)
+        sleep(infer_s)
         return [selection.assets.frames[selection.index] for selection in selections]
 
     avatar.inference_batch = inference_batch
@@ -41,7 +47,7 @@ def fake_session(asr, batch_size, infer_s, l=10, r=10):
     return avatar
 
 
-async def first_speech_latency(avatar, lead_in, send, video=None):
+async def first_speech_latency(avatar, lead_in, send):
     """Seconds from send() to the first non-silent audio frame returned by the WebRTC track,
     and the longest a video frame was held past its slot in between."""
     player = HumanPlayer(avatar)
@@ -56,12 +62,10 @@ async def first_speech_latency(avatar, lead_in, send, video=None):
     async def pull_video():
         nonlocal held
         while True:
-            frame = await player.video.recv()
+            await player.video.recv()
             track = player.video
             if sent.is_set():
                 held = max(held, time.time() - track._start - track.current_frame_count * VIDEO_PTIME)
-            if video is not None:
-                video.append(int(frame.to_ndarray(format='bgr24')[0, 0, 0]))
 
     async def first_speech():
         while not (await player.audio.recv()).to_ndarray().any() or not sent.is_set():
@@ -84,37 +88,178 @@ async def first_speech_latency(avatar, lead_in, send, video=None):
         player.audio.stop()
 
 
-class IdleLatencyTest(unittest.IsolatedAsyncioTestCase):
-    async def test_first_speech_waits_at_most_one_batch_after_idle_or_interrupt(self):
+class StopClock(BaseException):
+    pass
+
+
+class Clock:
+    """Run one worker at a time and advance time only between blocking operations."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.pending = []
+        self.order = count()
+        self.workers = []
+        self.yields = Queue()
+        self.stopped = False
+        self.active = None
+
+    def time(self):
+        return self.now
+
+    perf_counter = time
+
+    def start(self, target, args=()):
+        ready = Event()
+
+        def run():
+            try:
+                self.wait_turn(ready)
+                target(*args)
+            except StopClock:
+                pass
+            except BaseException as error:
+                self.yields.put(error)
+                return
+            self.yields.put(None)
+
+        worker = Thread(target=run)
+        worker.start()
+        self.workers.append((worker, ready))
+        heappush(self.pending, (self.now, next(self.order), ready))
+
+    def wait_turn(self, ready):
+        ready.wait()
+        ready.clear()
+        if self.stopped:
+            raise StopClock
+
+    def sleep(self, delay):
+        ready = self.active
+        if ready is None:
+            self.now += delay
+            return
+        self.yields.put(delay)
+        self.wait_turn(ready)
+
+    async def async_sleep(self, delay):
+        self.sleep(delay)
+
+    def run_until(self, deadline, done):
+        try:
+            while self.pending and self.pending[0][0] < deadline and not done():
+                self.now, _, self.active = heappop(self.pending)
+                self.active.set()
+                delay = self.yields.get()
+                if isinstance(delay, BaseException):
+                    raise delay
+                if delay is not None:
+                    heappush(self.pending, (self.now + delay, next(self.order), self.active))
+        finally:
+            self.stopped = True
+            for _, ready in self.workers:
+                ready.set()
+            for worker, _ in self.workers:
+                worker.join()
+
+    def queue(self, maxsize=0):
+        clock = self
+
+        class ClockQueue(Queue):
+            def get(self, block=True, timeout=None):
+                if block:
+                    clock.wait_for(self.empty, timeout)
+                return super().get(block=False)
+
+            def put(self, item, block=True, timeout=None):
+                if block:
+                    clock.wait_for(self.full, timeout)
+                return super().put(item, block=False)
+
+        return ClockQueue(maxsize)
+
+    def wait_for(self, blocked, timeout):
+        deadline = float('inf') if timeout is None else self.now + timeout
+        while blocked() and self.now < deadline:
+            self.sleep(min(.001, deadline - self.now))
+
+
+def check_latency(case):
+    clock = Clock()
+    latency = None
+    sent_at = None
+    video = []
+
+    def render_thread(target, args):
+        return SimpleNamespace(start=lambda: clock.start(target, args))
+
+    def send(value, length):
+        for _ in range(length):
+            avatar.put_audio_frame(np.full(avatar.chunk, value, dtype=np.float32), {})
+
+    def speak():
+        nonlocal sent_at
+        if case['interrupt']:
+            send(.25, 100)
+        clock.sleep(case['idle_s'])
+        if case['interrupt']:
+            avatar.flush_talk()
+        sent_at = clock.now
+        send(.5, case['length'])
+
+    async def pull_audio():
+        nonlocal latency
+        while True:
+            samples = (await player.audio.recv()).to_ndarray()
+            if sent_at is not None and samples.any():
+                np.testing.assert_array_equal(samples, int(.5 * 32767))
+                latency = clock.now - sent_at
+                return
+
+    async def pull_video():
+        while True:
+            frame = await player.video.recv()
+            video.append(int(frame.to_ndarray(format='bgr24')[0, 0, 0]))
+
+    with (
+        patch.object(base_avatar, 'Thread', render_thread),
+        patch.object(base_avatar, 'Queue', clock.queue),
+        patch.object(base_avatar, 'time', clock),
+        patch.object(base_asr, 'Queue', clock.queue),
+        patch.object(webrtc, 'time', clock),
+        patch.object(webrtc, 'asyncio', SimpleNamespace(sleep=clock.async_sleep)),
+    ):
+        avatar = fake_session(FakeASR, case['batch_size'], case['infer_s'], 0, case['r'], clock.sleep)
+        avatar.tts.render = lambda _: None
+        player = HumanPlayer(avatar)
+        player._start = lambda track: None
+        for track in (player.video, player.audio):
+            track._queue = clock.queue(track._queue.maxsize)
+        quit_event = SimpleNamespace(is_set=lambda: False, wait=clock.sleep)
+        clock.start(avatar.render, (quit_event,))
+        clock.start(speak)
+        clock.start(lambda: asyncio.run(pull_video()))
+        clock.start(lambda: asyncio.run(pull_audio()))
+        clock.run_until(clock.now + 1, lambda: latency is not None)
+    return latency, video
+
+
+class IdleLatencyTest(unittest.TestCase):
+    def test_first_speech_waits_at_most_one_batch_after_idle_or_interrupt(self):
         rng = random.Random(51)
         cases = [dict(batch_size=batch_size, r=rng.choice((0, 2, 4)), infer_s=rng.uniform(0, .8) * batch_size * .04,
                       idle_s=rng.uniform(0, .3), length=rng.randint(1, 30), interrupt=i % 2 == 1)
                  for i, batch_size in enumerate(rng.randint(1, 4) for _ in range(12))]
 
-        async def check(case, avatar):
-            async def send():
-                for _ in range(case['length']):
-                    avatar.put_audio_frame(np.full(avatar.chunk, .5, dtype=np.float32), {})
-
-            async def interrupt_talk():
-                for _ in range(100):
-                    avatar.put_audio_frame(np.full(avatar.chunk, .25, dtype=np.float32), {})
-                await asyncio.sleep(case['idle_s'])
-                avatar.flush_talk()
-
-            video = []
-            lead_in = interrupt_talk() if case['interrupt'] else asyncio.sleep(case['idle_s'])
-            latency, _ = await first_speech_latency(avatar, lead_in, send, video)
-            # The feature window's right context (r audio frames) delays audio by design. The 150 ms is
-            # three 40 ms frames (the gate's margin, the frame being paced, the pacing phase) plus jitter.
-            bound = case['batch_size'] * .04 + case['infer_s'] + case['r'] * .02 + .15
-            self.assertLess(latency, bound, case)
-            self.assertEqual(video, [mirror_index(5, i) for i in range(len(video))], case)
-
         with patch.object(logger, 'info'):
-            avatars = await asyncio.gather(*(asyncio.to_thread(
-                fake_session, FakeASR, case['batch_size'], case['infer_s'], 0, case['r']) for case in cases))
-            await asyncio.gather(*map(check, cases, avatars))
+            for case in cases:
+                with self.subTest(**case):
+                    # One batch, inference, right context, and the handoff pacing allowance.
+                    bound = case['batch_size'] * .04 + case['infer_s'] + case['r'] * .02 + .15
+                    latency, video = check_latency(case)
+                    self.assertIsNotNone(latency, f'No speech handed off before {bound:.3f} s')
+                    self.assertLess(latency, bound)
+                    self.assertEqual(video, [mirror_index(5, i) for i in range(len(video))])
 
 
 async def bench(model='wav2lip', trials=5, mode='idle'):
