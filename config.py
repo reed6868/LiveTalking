@@ -52,10 +52,9 @@ def parse_args():
     parser.add_argument('-l', type=int, default=10)
     parser.add_argument('-m', type=int, default=8)
     parser.add_argument('-r', type=int, default=10)
-    parser.add_argument('--trim_silence', action='store_true', help='trim quiet frames at sentence edges')
 
     # ─── 画面 ──────────────────────────────────────────────────────────
-    parser.add_argument('--transition_ms', type=int, default=0, help='speech and idle crossfade duration in ms')
+    parser.add_argument('--transition_ms', type=int, default=0, help='crossfade duration in ms when the frame source changes')
     # parser.add_argument('--W', type=int, default=450, help="GUI width")
     # parser.add_argument('--H', type=int, default=450, help="GUI height")
 

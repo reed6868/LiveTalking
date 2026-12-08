@@ -59,19 +59,6 @@ class AudioFrameData:
     type: int = 0  # 默认值
     userdata: dict = field(default_factory=dict)
 
-# Treat audio below -50 dBFS as silence so low-level TTS noise does not keep the mouth moving.
-SILENCE_RMS = 10 ** (-50 / 20)
-HANGOVER_FRAMES = 3
-SPEECH_GAP = -1
-
-
-@dataclass
-class SentenceAudio:
-    start: dict | None
-    hangover: int = HANGOVER_FRAMES - 1
-    tail: list[tuple[NDArray[np.float32], dict]] = field(default_factory=list)
-
-
 class AvatarAssets(NamedTuple):
     frames: list
     inputs: list
@@ -100,10 +87,6 @@ class BaseAvatar:
         self.epoch = 0
         self._handoff_lock = Lock()
         self._active_sentences = {}
-        self.trim_silence = getattr(opt, 'trim_silence', False)
-        self._trim_lock = Lock()
-        self._sentence_audio = {}
-
         self.speaking = False
         self.recording = False
         self._record_video_pipe = None
@@ -210,61 +193,7 @@ class BaseAvatar:
         datainfo = dict(datainfo, _epoch=datainfo.get('_epoch', self.epoch))
         if not hasattr(self, 'asr') or datainfo['_epoch'] != self.epoch:
             return
-        if not self.trim_silence:
-            self.asr.put_audio_frame(audio_chunk, datainfo)
-            return
-        with self._trim_lock:
-            if datainfo['_epoch'] == self.epoch:
-                self._trim_audio_frame(audio_chunk, datainfo)
-
-    def _trim_audio_frame(self, audio, event):
-        sentence = event.get('_sentence')
-        status = event.get('status')
-        end = status == 'end' or event.get('_ends_sentence', False)
-        if status == 'start' or (end and sentence not in self._sentence_audio):
-            self._sentence_audio[sentence] = SentenceAudio(dict(event, status='start'))
-        state = self._sentence_audio.get(sentence)
-        if state is None:
-            self.asr.put_audio_frame(audio, event)
-            return
-
-        quiet = np.mean(np.square(audio)) < SILENCE_RMS ** 2
-        frame_type = 0
-        if not quiet:
-            for held_audio, held_event in state.tail:
-                self.asr.put_audio_frame(held_audio, held_event)
-            state.tail.clear()
-            state.hangover = HANGOVER_FRAMES - 1
-        elif state.start is not None:
-            if not end:
-                return
-            audio = np.zeros_like(audio)
-            frame_type = 1
-        elif state.hangover:
-            state.hangover -= 1
-        elif not end:
-            state.tail.append((audio, event))
-            return
-        else:
-            # The last hangover frame carries the end after earlier frames have gone to handoff.
-            if state.tail:
-                audio = state.tail[0][0]
-            frame_type = 1
-
-        if state.start is not None:
-            event = dict(state.start | event, status='start', _ends_sentence=end)
-            state.start = None
-        if end:
-            del self._sentence_audio[sentence]
-        self.asr.put_audio_frame(audio, event, frame_type=frame_type)
-
-    def speech_gap_epoch(self):
-        if not self.trim_silence:
-            return None
-        with self._trim_lock:
-            if any(state.start is None for state in self._sentence_audio.values()):
-                return self.epoch
-        return None
+        self.asr.put_audio_frame(audio_chunk, datainfo)
 
     def put_audio_file(self, filebyte, datainfo:dict={}):
         self._put_audio_stream(filebyte, datainfo, from_bytes=True)
@@ -277,10 +206,6 @@ class BaseAvatar:
         if epoch != self.epoch:
             return
         stream = self.__create_bytes_stream(BytesIO(source) if from_bytes else source)
-        if self.trim_silence:
-            padding = -len(stream) % self.chunk if len(stream) else self.chunk
-            if padding:
-                stream = np.pad(stream, (0, padding))
         frames = len(stream) // self.chunk
         datainfo = dict(datainfo, _epoch=epoch, _sentence=object())
         for i in range(frames):
@@ -311,8 +236,7 @@ class BaseAvatar:
         return stream
 
     def flush_talk(self):
-        with self._handoff_lock, self._trim_lock:
-            self._sentence_audio.clear()
+        with self._handoff_lock:
             if hasattr(getattr(self, 'tts', None), 'flush_talk'):
                 self.tts.flush_talk()
             if hasattr(getattr(self, 'asr', None), 'flush_talk'):
@@ -512,10 +436,7 @@ class BaseAvatar:
             )
 
              # 检测状态变化
-            current_speaking = not is_all_silence or (self.trim_silence and any(
-                frame.type == SPEECH_GAP and frame.userdata.get('_epoch', epoch) == epoch
-                for frame in audio_frames
-            ))
+            current_speaking = not is_all_silence
 
             if not self.home_frames and current_speaking and not last_speaking and self.custom_index.get(1) is not None:
                 index = 0
@@ -526,7 +447,7 @@ class BaseAvatar:
                 if self.home_frames:
                     pair_speaking = (
                         all(frame.userdata.get('_epoch', epoch) == epoch for frame in pair)
-                        and any(frame.type in (0, SPEECH_GAP) for frame in pair)
+                        and any(frame.type == 0 for frame in pair)
                     )
                     if pair_speaking and not last_pair_speaking:
                         index = self.home_frames[home]
@@ -534,8 +455,7 @@ class BaseAvatar:
                     last_pair_speaking = pair_speaking
                 for frame in pair:
                     event = frame.userdata
-                    if ((frame.type == 0 or self.trim_silence)
-                            and event.get('status') == 'start' and 'action' in event):
+                    if frame.type == 0 and event.get('status') == 'start' and 'action' in event:
                         bound_epoch = event.get('_epoch', epoch)
                         if bound_epoch == self.epoch:
                             self.request_action(event['action'], bound_epoch)
@@ -554,7 +474,10 @@ class BaseAvatar:
                     next_index = action.index + 1
                     if next_index == len(action.assets.frames):
                         action = None
-                        index = 0
+                        if self.home_frames:
+                            index, home = self.home_frames[home], (home + 1) % len(self.home_frames)
+                        else:
+                            index = 0
                     else:
                         action = AvatarFrame(action.assets, next_index, action.action_name)
 
@@ -582,7 +505,7 @@ class BaseAvatar:
     def process_frames(self,quit_event):
         transition_frames = math.ceil(getattr(self.opt, 'transition_ms', 0) * self.opt.fps / 1000)
         last_speaking = False
-        last_frame = transition_from = None
+        last_frame = transition_from = last_source = None
         transition_step = 0
 
         self.output.start()
@@ -597,17 +520,16 @@ class BaseAvatar:
             epoch = self.epoch
             stale_audio = any(frame.userdata.get('_epoch', epoch) != epoch for frame in audio_frames)
             has_speech = not stale_audio and any(frame.type == 0 for frame in audio_frames)
-            speech_gap = not stale_audio and any(frame.type == SPEECH_GAP for frame in audio_frames)
-            current_speaking = has_speech or speech_gap
-            if current_speaking != last_speaking:
-                logger.info(f"状态切换：{'说话' if last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
-                transition_from, transition_step = last_frame, 0
-            last_speaking = self.speaking = current_speaking
+            if has_speech != last_speaking:
+                logger.info(f"状态切换：{'说话' if last_speaking else '静音'} → {'说话' if has_speech else '静音'}")
+            last_speaking = self.speaking = has_speech
 
             action = selection if selection.action_name is not None else None
+            source = ('action', action.action_name) if action is not None else ('base',)
             if not has_speech:
                 audiotype = 1 if stale_audio else audio_frames[0].type
-                if not speech_gap and action is None and self.custom_index.get(audiotype) is not None:
+                if action is None and self.custom_index.get(audiotype) is not None:
+                    source = ('idle', audiotype)
                     mirindex = mirror_index(len(self.custom_img_cycle[audiotype]),self.custom_index[audiotype])
                     combine_frame = self.custom_img_cycle[audiotype][mirindex]
                     if transition_frames > 0:
@@ -623,6 +545,9 @@ class BaseAvatar:
                     combine_frame = selection.assets.frames[selection.index].copy()
 
             if transition_frames > 0:
+                # Blend whenever the frame source changes: idle, talking base, or a named action clip.
+                if source != last_source:
+                    transition_from, transition_step, last_source = last_frame, 0, source
                 if transition_from is not None:
                     transition_step += 1
                     if transition_step < transition_frames:

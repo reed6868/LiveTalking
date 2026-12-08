@@ -1,24 +1,16 @@
-import asyncio
-import io
 import json
 import random
 import tempfile
 import unittest
 from pathlib import Path
-from queue import Queue
 from unittest.mock import Mock, patch
 
 import cv2
 import numpy as np
-import soundfile as sf
-from aiohttp import FormData, WSMsgType, web
-from aiohttp.test_utils import TestClient, TestServer
 
-from avatars.base_avatar import AudioFrameData
-from server.routes import session_manager, setup_routes
+from avatars.base_avatar import AudioFrameData, AvatarAssets
 from test_actions import render_batches
-from test_interrupt_epoch import avatar_session, sse_events
-from test_ws_audio import packets_for
+from test_interrupt_epoch import avatar_session
 from utils.logger import logger
 
 
@@ -49,14 +41,16 @@ class LiveVisualTest(unittest.TestCase):
         frames = [image(i) for i in range(60)]
         with tempfile.TemporaryDirectory() as directory, patch.object(logger, 'info'):
             for batch_size in (1, 2, 4):
-                for homes in ([], sorted(rng.sample(range(15), 4))):
+                for homes, duration in (([], None), ([], 0), (sorted(rng.sample(range(15), 4)), None),
+                                        (sorted(rng.sample(range(15), 4)), 0)):
                     path = Path(directory) / 'home_frames.json'
                     if homes:
                         path.write_text(json.dumps(homes), encoding='utf-8')
                     else:
                         path.unlink(missing_ok=True)
                     with patch('avatars.base_avatar.Path', return_value=path):
-                        avatar = avatar_session(batch_size, avatar_id='host', frames=frames)
+                        options = {} if duration is None else {'transition_ms': duration}
+                        avatar = avatar_session(batch_size, avatar_id='host', frames=frames, **options)
                     avatar.custom_img_cycle[1] = [image(200)]
                     avatar.custom_index[1] = 0
                     avatar.inference_batch = lambda selections, _: [
@@ -103,141 +97,54 @@ class LiveVisualTest(unittest.TestCase):
                     cv2.putText(frame, 'LiveTalking', (10, 20), cv2.FONT_HERSHEY_SIMPLEX, .3, (128, 128, 128), 1)
                     np.testing.assert_array_equal(actual, frame)
 
-    def test_pending_quiet_audio_stays_on_base_and_interrupt_discards_it(self):
-        avatar = avatar_session(trim_silence=True, frames=[image(80)])
-        avatar.custom_img_cycle[1] = [image(20)]
-        avatar.custom_index[1] = 0
-        avatar.inference_batch = Mock(side_effect=lambda *_: [image(220)])
-        avatar.output = Mock()
-        messages = Queue()
-        avatar.add_msgqueue(messages)
-        start = dict(_epoch=avatar.epoch, _sentence=object(), status='start', text='old')
-        voiced = np.full(320, .25, dtype=np.float32)
-        quiet = np.full(320, .001, dtype=np.float32)
-        with patch.object(logger, 'info'):
-            avatar.put_audio_frame(voiced, start)
-            for _ in range(8):
-                avatar.put_audio_frame(quiet, {'_epoch': start['_epoch'], '_sentence': start['_sentence']})
-            render(avatar, ([[avatar.asr.get_audio_frame(), avatar.asr.get_audio_frame()]] for _ in range(3)))
-            self.assertEqual(avatar.inference_batch.call_count, 2)
-            self.assertTrue(avatar.is_speaking())
-            self.assertEqual([int(call.args[0][31, 0, 0]) for call in avatar.output.push_video_frame.call_args_list], [220, 220, 80])
-            audio, event = avatar.output.push_audio_frame.call_args_list[0].args
-            avatar.handoff_audio(audio, event)
-            avatar.flush_talk()
-            avatar.put_audio_frame(voiced, dict(start, status='end'))
-            self.assertTrue(avatar.asr.queue.empty())
-            np.testing.assert_array_equal(avatar.handoff_audio(audio, event), 0)
-            self.assertEqual(sse_events(messages), [{'text': 'old', 'status': 'start'},
-                                                    {'text': 'old', 'status': 'end', 'interrupted': True}])
-            render(avatar, [[[avatar.asr.get_audio_frame(), avatar.asr.get_audio_frame()]]])
-            self.assertFalse(avatar.is_speaking())
-            self.assertEqual(int(avatar.output.push_video_frame.call_args.args[0][31, 0, 0]), 20)
-            avatar.put_audio_frame(voiced, dict(_sentence=object(), text='new', status='start', _ends_sentence=True))
-            self.assertEqual(handoff(avatar), pcm([8192]))
-            self.assertEqual(sse_events(messages), [{'text': 'new', 'status': status} for status in ('start', 'end')])
+    def test_home_frames_file_accepts_only_sorted_unique_indices(self):
+        rng = random.Random(836)
+        frames = [image(i) for i in range(30)]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'home_frames.json'
+            for _ in range(20):
+                valid = sorted(rng.sample(range(len(frames)), rng.randint(2, 5)))
+                path.write_text(json.dumps(valid), encoding='utf-8')
+                with patch('avatars.base_avatar.Path', return_value=path):
+                    avatar = avatar_session(1, avatar_id='host', frames=frames)
+                self.assertEqual(avatar.home_frames, tuple(valid))
+                for invalid in ([], sorted(valid, reverse=True), [len(frames)], [True], [0.0], 'nope'):
+                    path.write_text(json.dumps(invalid), encoding='utf-8')
+                    with self.assertRaises(ValueError), patch('avatars.base_avatar.Path', return_value=path):
+                        avatar_session(1, avatar_id='host', frames=frames)
 
-
-def pcm(values):
-    return np.repeat(np.asarray(values, dtype='<i2'), 320).tobytes()
-
-
-def handoff(avatar):
-    frames = []
-    while not avatar.asr.queue.empty():
-        frame = avatar.asr.queue.get_nowait()
-        audio = avatar.handoff_audio(frame.data, frame.userdata)
-        frames.append((audio * 32768).astype('<i2').tobytes())
-    return b''.join(frames)
-
-
-class TrimSilenceTest(unittest.IsolatedAsyncioTestCase):
-    async def test_websocket_preserves_speech_pauses_and_marker_pairs_across_random_packets(self):
-        rng = random.Random(831)
-        avatar = avatar_session(trim_silence=True)
-        messages = Queue()
-        avatar.add_msgqueue(messages)
-        app = web.Application()
-        setup_routes(app)
-        with patch.object(session_manager, 'sessions', {'test': avatar}), patch.object(logger, 'info'):
-            async with (TestClient(TestServer(app)) as client,
-                        client.ws_connect('/ws/audio?sessionid=test', autoping=False) as ws,
-                        client.get('/sse?sessionid=test') as sse):
-                async def sync():
-                    await ws.ping(b'drain')
-                    self.assertEqual((await ws.receive(timeout=1)).type, WSMsgType.PONG)
-
-                for ident in range(42):
-                    leading = [rng.randint(-90, 90) for _ in range(rng.randrange(10))]
-                    middle = [rng.randint(-90, 90) for _ in range(rng.randrange(10))]
-                    trailing = [rng.randint(-90, 90) for _ in range(rng.randrange(10))]
-                    first = [rng.randrange(1024, 16000) for _ in range(rng.randint(1, 4))]
-                    last = [-rng.randrange(1024, 16000) for _ in range(rng.randint(1, 4))]
-                    sent_before_end = None
-                    if ident == 0:
-                        source, expected = [], [0]
-                    elif ident == 1:
-                        source, expected = first[:1], first[:1]
-                    elif ident == 2:
-                        source, expected = leading + [0] + trailing, [0]
-                    else:
-                        source = leading + first + middle + last + trailing
-                        expected = first + middle + last + trailing[:3]
-                        sent_before_end = pcm(first + middle[:2])
-                    data = dict(id=ident, text=f'sentence {ident}', action='wave')
-                    await ws.send_json(dict(data, type='begin'))
-                    early = b''
-                    if sent_before_end is not None:
-                        prefix = leading + first + middle
-                        # Include one voiced frame because the WS rechunker keeps the last frame.
-                        prefix_pcm = pcm(prefix) + pcm(last[:1])
-                        for packet in packets_for(prefix_pcm, rng):
-                            await ws.send_bytes(packet)
-                        await sync()
-                        early = handoff(avatar)
-                        self.assertEqual(early, sent_before_end)
-                        self.assertEqual(sse_events(messages), [dict(data, status='start')])
-                        source = last[1:] + trailing
-                    for packet in packets_for(pcm(source), rng):
-                        await ws.send_bytes(packet)
-                    await ws.send_json(dict(type='end', id=ident))
-                    await sync()
-                    self.assertEqual(early + handoff(avatar), pcm(expected))
-                    statuses = ('end',) if early else ('start', 'end')
-                    expected_events = [dict(data, status=status) for status in statuses]
-                    self.assertEqual(sse_events(messages), expected_events)
-                    if ident < 3:
-                        for event in expected_events:
-                            line = await asyncio.wait_for(sse.content.readuntil(b'\n\n'), 1)
-                            self.assertEqual(json.loads(line.removeprefix(b'data: ')), event)
-
-    async def test_upload_and_edge_tts_share_trimming_and_default_keeps_audio(self):
-        values = [31] * 4 + [4000, -4000] + [42] * 7
-        source = io.BytesIO()
-        sf.write(source, np.frombuffer(pcm(values), dtype='<i2'), 16000, format='WAV')
-        for trim in (False, True):
-            avatar = avatar_session(trim_silence=trim)
-            messages = Queue()
-            avatar.add_msgqueue(messages)
-            app = web.Application()
-            setup_routes(app)
-            expected = pcm([4000, -4000, 42, 42, 42] if trim else values)
-
-            async def collect(*_):
-                avatar.tts.input_stream.write(source.getvalue())
-
-            with (patch.object(session_manager, 'sessions', {'test': avatar}), patch.object(logger, 'info'),
-                  patch.object(avatar.tts, '_collect_audio', collect)):
-                async with TestClient(TestServer(app)) as client:
-                    form = FormData()
-                    form.add_field('sessionid', 'test')
-                    form.add_field('file', source.getvalue(), filename='test.wav')
-                    async with client.post('/humanaudio', data=form) as response:
-                        self.assertEqual((await response.json())['code'], 0)
-                    self.assertEqual(handoff(avatar), expected)
-                    self.assertEqual([event['status'] for event in sse_events(messages)], ['start', 'end'])
-                    async with client.post('/human', json={'sessionid': 'test', 'type': 'echo', 'text': 'test'}) as response:
-                        self.assertEqual((await response.json())['code'], 0)
-                    await asyncio.to_thread(avatar.tts.process_tts, Mock(**{'is_set.side_effect': [False, True]}))
-                    self.assertEqual(handoff(avatar), expected)
-                    self.assertEqual(sse_events(messages), [{'status': status, 'text': 'test'} for status in ('start', 'end')])
+    def test_action_clip_blends_on_entry_and_exit_and_resumes_rotation(self):
+        with patch.object(logger, 'info'), patch.object(logger, 'warning'):
+            for duration, blending in ((0, False), (160, True)):
+                frames = [image(i) for i in range(60)]
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / 'home_frames.json'
+                    path.write_text(json.dumps([5, 15, 25]), encoding='utf-8')
+                    with patch('avatars.base_avatar.Path', return_value=path):
+                        avatar = avatar_session(18, avatar_id='host', frames=frames, transition_ms=duration)
+                avatar.custom_img_cycle[1] = [image(20) for _ in range(18)]
+                avatar.custom_index[1] = 0
+                avatar.actions = {'wave': AvatarAssets([image(40 + i) for i in range(6)], frames, [(0, 0, 1, 1)] * 6)}
+                avatar.inference_batch = lambda selections, _: [frame.assets.frames[frame.index] for frame in selections]
+                avatar.paste_back_frame = lambda result, _: result.copy()
+                avatar.output = Mock()
+                submitted = []
+                avatar.output.push_video_frame.side_effect = lambda frame, _: submitted.append(frame.copy())
+                start = [AudioFrameData(np.zeros(320, dtype=np.float32), type=0,
+                                        userdata={'status': 'start', 'action': 'wave'}),
+                         AudioFrameData(np.zeros(320, dtype=np.float32), type=0)]
+                render(avatar, [[pair(False), pair(False), start] + [pair(True)] * 9 + [pair(False)] * 6])
+                raw = [20, 20, 40, 41, 42, 43, 44, 45, 15, 16, 17, 18, 20, 20, 20, 20, 20, 20]
+                expected = [image(value) for value in raw]
+                if blending:
+                    for first in (2, 8, 12):
+                        for step in range(1, 4):
+                            expected[first + step - 1] = cv2.addWeighted(
+                                image(raw[first - 1]), 1 - step / 4, image(raw[first + step - 1]), step / 4, 0)
+                for frame in expected:
+                    cv2.putText(frame, 'LiveTalking', (10, 20), cv2.FONT_HERSHEY_SIMPLEX, .3, (128, 128, 128), 1)
+                self.assertEqual(len(submitted), len(expected))
+                for actual, value in zip(submitted, expected, strict=True):
+                    np.testing.assert_array_equal(actual, value)
+                if not blending:
+                    self.assertEqual([int(frame[31, 0, 0]) for frame in submitted[8:12]], [15, 16, 17, 18])

@@ -22,7 +22,7 @@ import queue
 from queue import Queue
 from numpy.typing import NDArray
 
-from avatars.base_avatar import AudioFrameData, BaseAvatar, SPEECH_GAP
+from avatars.base_avatar import BaseAvatar,AudioFrameData
 
 
 class BaseASR:
@@ -50,8 +50,8 @@ class BaseASR:
         with self.queue.mutex:
             self.queue.queue.clear()
 
-    def put_audio_frame(self, audio_chunk: NDArray[np.float32], datainfo: dict, *, frame_type=0):
-        self.queue.put(AudioFrameData(data=audio_chunk, type=frame_type, userdata=datainfo))
+    def put_audio_frame(self,audio_chunk:NDArray[np.float32],datainfo:dict): #16khz 20ms pcm
+        self.queue.put(AudioFrameData(data=audio_chunk,type=0,userdata=datainfo))
 
     #return frame:audio pcm; type: 0-normal speak, 1-silence; eventpoint:custom event sync with audio
     def get_audio_frame(self)->AudioFrameData:        
@@ -65,9 +65,6 @@ class BaseASR:
             return self.queue.get(block=True, timeout=0.01)
         except queue.Empty:
             frame = np.zeros(self.chunk, dtype=np.float32)
-            epoch = self.parent.speech_gap_epoch() if self.parent else None
-            if epoch is not None:
-                return AudioFrameData(frame, type=SPEECH_GAP, userdata={'_epoch': epoch})
             return AudioFrameData(data=frame, type=1, userdata={})
 
 
