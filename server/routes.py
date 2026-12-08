@@ -203,6 +203,8 @@ async def ws_audio(request):
                         if len(pending) % 2:
                             logger.warning('Discarding odd trailing PCM byte in session %s', sessionid)
                         frames, pending = _rechunk_pcm(pending, end=True)
+                        if not frames and not started and getattr(avatar, 'trim_silence', False):
+                            frames = [bytes(PCM_FRAME_BYTES)]
                         send_frames(frames, end=True)
                     sentence = None
                 case {'type': 'interrupt'}:

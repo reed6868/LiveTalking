@@ -23,11 +23,11 @@ from streamout.virtualcam import VirtualCamOutput
 from utils.logger import logger
 
 
-def avatar_session(batch_size=1):
+def avatar_session(batch_size=1, *, frames=None, **options):
     opt = SimpleNamespace(fps=25, batch_size=batch_size, l=0, r=0, sessionid='test',
-                          tts='edgetts', transport='webrtc', REF_FILE=None)
-    frames = [np.zeros((32, 32, 3), dtype=np.uint8)]
-    avatar = BaseAvatar(opt, AvatarAssets(frames, frames, [(0, 0, 1, 1)]))
+                          tts='edgetts', transport='webrtc', REF_FILE=None, **options)
+    frames = frames if frames is not None else [np.zeros((32, 32, 3), dtype=np.uint8)]
+    avatar = BaseAvatar(opt, AvatarAssets(frames, frames, [(0, 0, 1, 1)] * len(frames)))
     avatar.asr = BaseASR(opt, avatar)
     avatar.inference_batch = lambda selections, features: frames
     avatar.paste_back_frame = lambda frame, selection: frame
