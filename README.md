@@ -125,6 +125,10 @@ python app.py --transport webrtc --model wav2lip --avatar_id wav2lip256_avatar1
 
 For live commerce with MuseTalk on an RTX 4090, start with `--batch_size 8`. First audio waits for one batch of audio, which spans 320 ms for eight video frames. Inference at batch size 8 runs at about 2.5× real time. With PCM paced in real time over `WS /ws/audio` for 10 rounds per setting, median first-audio latency at handoff was 969 ms at batch size 16, 649 ms at 8, and 496 ms at 4.
 
+To rotate gestures, add `data/avatars/<avatar_id>/home_frames.json` with a nonempty, sorted list of distinct zero-based talking-base frame indices at the home pose, such as `[0,245,490,735,980]`. Each switch to speech, and each action clip exit, advances to the next entry and wraps at the end. With a custom idle clip and no file, speech starts at frame 0.
+
+Try `--transition_ms 200` for a crossfade between idle, speech, and action clips. The default `0` cuts directly.
+
 >  **注意**: 服务端需开放端口 TCP:8010, UDP:1-65536  
 
 

@@ -229,6 +229,26 @@ class ActionClipsTest(unittest.TestCase):
             self.assertEqual(runner.run(request('POST', '/action', {'sessionid': 'test', 'name': 'pick'}))['code'], 0)
             self.assertEqual(avatar._action_requests.get_nowait(), ('pick', None))
 
+    def test_action_loader_rejects_random_frame_or_face_size_mismatches(self):
+        rng = random.Random(9182)
+        avatar = avatar_session()
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'data/avatars/host/actions/pick').mkdir(parents=True)
+            with patch('avatars.base_avatar.Path', side_effect=lambda relative: Path(directory) / relative):
+                avatar.opt.avatar_id = 'host'
+                for _ in range(20):
+                    length = rng.randint(1, 4)
+                    frames = [np.zeros(avatar.avatar.frames[0].shape, np.uint8) for _ in range(length)]
+                    inputs = [np.zeros(avatar.avatar.inputs[0].shape, np.uint8) for _ in range(length)]
+                    broken = np.zeros((rng.choice([s for s in range(1, 80) if s != 32]),) * 2 + (3,), np.uint8)
+                    if rng.random() < .5:
+                        frames[rng.randrange(length)] = broken
+                    else:
+                        inputs[rng.randrange(length)] = broken
+                    clip = AvatarAssets(frames, inputs, [(0, 0, 1, 1)] * length)
+                    with self.assertRaisesRegex(ValueError, 'Incompatible action clip'):
+                        avatar.load_actions(lambda _: clip)
+
     def test_action_temporarily_replaces_custom_audiotype_video(self):
         avatar = avatar_session()
         avatar.actions['pick'] = make_clip(1, 1)

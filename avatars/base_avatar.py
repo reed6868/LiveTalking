@@ -78,6 +78,7 @@ class BaseAvatar:
     def __init__(self, opt, avatar):
         self.opt = opt
         self.avatar = avatar
+        self.home_frames = self._load_home_frames()
         self.actions = {}
         self._action_requests = Queue()
         self.sample_rate = 16000
@@ -86,7 +87,6 @@ class BaseAvatar:
         self.epoch = 0
         self._handoff_lock = Lock()
         self._active_sentences = {}
-
         self.speaking = False
         self.recording = False
         self._record_video_pipe = None
@@ -150,6 +150,21 @@ class BaseAvatar:
         if hasattr(self, 'tts'):
             self.tts.put_msg_txt(msg, datainfo)
     
+    def _load_home_frames(self) -> tuple[int, ...]:
+        avatar_id = getattr(self.opt, 'avatar_id', None)
+        if not avatar_id:
+            return ()
+        path = Path(f'./data/avatars/{avatar_id}/home_frames.json')
+        try:
+            frames = json.loads(path.read_text(encoding='utf-8'))
+        except FileNotFoundError:
+            return ()
+        if (not isinstance(frames, list) or not frames
+                or any(type(i) is not int or not 0 <= i < len(self.avatar.frames) for i in frames)
+                or frames != sorted(set(frames))):
+            raise ValueError(f'Expected sorted, unique avatar frame indices in {path}')
+        return tuple(frames)
+
     def load_actions(self, load_avatar):
         root = Path(f'./data/avatars/{self.opt.avatar_id}/actions')
         if not root.is_dir():
@@ -176,8 +191,9 @@ class BaseAvatar:
 
     def put_audio_frame(self, audio_chunk:NDArray[np.float32], datainfo:dict={}): # 16khz 20ms pcm
         datainfo = dict(datainfo, _epoch=datainfo.get('_epoch', self.epoch))
-        if hasattr(self, 'asr') and datainfo['_epoch'] == self.epoch:
-            self.asr.put_audio_frame(audio_chunk, datainfo)
+        if not hasattr(self, 'asr') or datainfo['_epoch'] != self.epoch:
+            return
+        self.asr.put_audio_frame(audio_chunk, datainfo)
 
     def put_audio_file(self, filebyte, datainfo:dict={}):
         self._put_audio_stream(filebyte, datainfo, from_bytes=True)
@@ -397,6 +413,8 @@ class BaseAvatar:
         count = 0
         counttime = 0
         last_speaking = False
+        last_pair_speaking = False
+        home = 0
 
         # syncnet_T = 12  # 时间步
         # weight_dtype = torch.float16  # 数据类型
@@ -420,12 +438,21 @@ class BaseAvatar:
              # 检测状态变化
             current_speaking = not is_all_silence
 
-            if current_speaking and not last_speaking and self.custom_index.get(1) is not None:
+            if not self.home_frames and current_speaking and not last_speaking and self.custom_index.get(1) is not None:
                 index = 0
 
             pairs = [audio_frames[i:i+2] for i in range(0, len(audio_frames), 2)]
             selections = []
             for pair in pairs:
+                if self.home_frames:
+                    pair_speaking = (
+                        all(frame.userdata.get('_epoch', epoch) == epoch for frame in pair)
+                        and any(frame.type == 0 for frame in pair)
+                    )
+                    if pair_speaking and not last_pair_speaking:
+                        index = self.home_frames[home]
+                        home = (home + 1) % len(self.home_frames)
+                    last_pair_speaking = pair_speaking
                 for frame in pair:
                     event = frame.userdata
                     if frame.type == 0 and event.get('status') == 'start' and 'action' in event:
@@ -447,7 +474,10 @@ class BaseAvatar:
                     next_index = action.index + 1
                     if next_index == len(action.assets.frames):
                         action = None
-                        index = 0
+                        if self.home_frames:
+                            index, home = self.home_frames[home], (home + 1) % len(self.home_frames)
+                        else:
+                            index = 0
                     else:
                         action = AvatarFrame(action.assets, next_index, action.action_name)
 
@@ -473,14 +503,10 @@ class BaseAvatar:
         logger.info('baseavatar inference thread stop')
 
     def process_frames(self,quit_event):
-        enable_transition = False  # 设置为False禁用过渡效果，True启用
-        
-        _last_speaking = False
-        _transition_start = time.time()
-        if enable_transition:
-            _transition_duration = 0.1  # 过渡时间
-            _last_silent_frame = None  # 静音帧缓存
-            _last_speaking_frame = None  # 说话帧缓存
+        transition_frames = math.ceil(getattr(self.opt, 'transition_ms', 0) * self.opt.fps / 1000)
+        last_speaking = False
+        last_frame = transition_from = last_source = None
+        transition_step = 0
 
         self.output.start()
         
@@ -493,52 +519,43 @@ class BaseAvatar:
             
             epoch = self.epoch
             stale_audio = any(frame.userdata.get('_epoch', epoch) != epoch for frame in audio_frames)
-            current_speaking = not stale_audio and any(frame.type == 0 for frame in audio_frames)
-            if current_speaking != _last_speaking:
-                logger.info(f"状态切换：{'说话' if _last_speaking else '静音'} → {'说话' if current_speaking else '静音'}")
-                _transition_start = time.time()
-            _last_speaking = current_speaking
+            has_speech = not stale_audio and any(frame.type == 0 for frame in audio_frames)
+            if has_speech != last_speaking:
+                logger.info(f"状态切换：{'说话' if last_speaking else '静音'} → {'说话' if has_speech else '静音'}")
+            last_speaking = self.speaking = has_speech
 
             action = selection if selection.action_name is not None else None
-            if not current_speaking: #全为静音数据，只需要取fullimg
-                self.speaking = False
+            source = ('action', action.action_name) if action is not None else ('base',)
+            if not has_speech:
                 audiotype = 1 if stale_audio else audio_frames[0].type
                 if action is None and self.custom_index.get(audiotype) is not None:
+                    source = ('idle', audiotype)
                     mirindex = mirror_index(len(self.custom_img_cycle[audiotype]),self.custom_index[audiotype])
-                    target_frame = self.custom_img_cycle[audiotype][mirindex]
+                    combine_frame = self.custom_img_cycle[audiotype][mirindex]
+                    if transition_frames > 0:
+                        combine_frame = combine_frame.copy()
                     self.custom_index[audiotype] += 1
                 else:
-                    target_frame = selection.assets.frames[selection.index].copy()
-                
-                if enable_transition:
-                    # 说话→静音过渡
-                    if time.time() - _transition_start < _transition_duration and _last_speaking_frame is not None:
-                        alpha = min(1.0, (time.time() - _transition_start) / _transition_duration)
-                        combine_frame = cv2.addWeighted(_last_speaking_frame, 1-alpha, target_frame, alpha, 0)
-                    else:
-                        combine_frame = target_frame
-                    # 缓存静音帧
-                    _last_silent_frame = combine_frame.copy()
-                else:
-                    combine_frame = target_frame
+                    combine_frame = selection.assets.frames[selection.index].copy()
             else:
-                self.speaking = True
                 try:
-                    current_frame = self.paste_back_frame(res_frame, selection)
+                    combine_frame = self.paste_back_frame(res_frame, selection)
                 except Exception as e:
                     logger.warning(f"paste_back_frame error: {e}")
-                    current_frame = selection.assets.frames[selection.index].copy()
-                if enable_transition:
-                    # 静音→说话过渡
-                    if time.time() - _transition_start < _transition_duration and _last_silent_frame is not None:
-                        alpha = min(1.0, (time.time() - _transition_start) / _transition_duration)
-                        combine_frame = cv2.addWeighted(_last_silent_frame, 1-alpha, current_frame, alpha, 0)
+                    combine_frame = selection.assets.frames[selection.index].copy()
+
+            if transition_frames > 0:
+                # Blend whenever the frame source changes: idle, talking base, or a named action clip.
+                if source != last_source:
+                    transition_from, transition_step, last_source = last_frame, 0, source
+                if transition_from is not None:
+                    transition_step += 1
+                    if transition_step < transition_frames:
+                        alpha = transition_step / transition_frames
+                        combine_frame = cv2.addWeighted(transition_from, 1 - alpha, combine_frame, alpha, 0)
                     else:
-                        combine_frame = current_frame
-                    # 缓存说话帧
-                    _last_speaking_frame = combine_frame.copy()
-                else:
-                    combine_frame = current_frame
+                        transition_from = None
+                last_frame = combine_frame.copy()
 
             cv2.putText(combine_frame, "LiveTalking", (10, 20), cv2.FONT_HERSHEY_SIMPLEX, 0.3, (128,128,128), 1)
             
