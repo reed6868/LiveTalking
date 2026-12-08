@@ -5,6 +5,10 @@ def get_image_blending(image,face,face_box,mask_array,crop_box):
     body = image
     x, y, x1, y1 = face_box
     x_s, y_s, x_e, y_e = crop_box
+    h, w = body.shape[:2]
+    # the saved mask covers crop_box, which may reach past the frame: clamp both
+    mask_array = mask_array[max(y_s,0)-y_s:min(y_e,h)-y_s, max(x_s,0)-x_s:min(x_e,w)-x_s]
+    x_s, y_s, x_e, y_e = max(x_s,0), max(y_s,0), min(x_e,w), min(y_e,h)
     face_large = body[y_s:y_e, x_s:x_e].copy()
     face_large[y-y_s:y1-y_s, x-x_s:x1-x_s]=face
 
