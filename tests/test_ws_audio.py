@@ -152,6 +152,8 @@ class WSAudioTest(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(handoff(drain_frames()), pcm[:640])
                     for status in ('start', 'end'):
                         event = await asyncio.wait_for(sse.content.readuntil(b'\n\n'), 1)
+                        while not event.startswith(b'data: '):
+                            event = await asyncio.wait_for(sse.content.readuntil(b'\n\n'), 1)
                         self.assertEqual(json.loads(event.removeprefix(b'data: ')), dict(data, status=status))
                     await ws.send_json(dict(type='end', id=data['id']))
                     close = await ws.receive(timeout=1)
