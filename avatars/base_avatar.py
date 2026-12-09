@@ -74,6 +74,22 @@ class AvatarFrame(NamedTuple):
     action_name: str | None = None
 
 
+def talking(pair, epoch):
+    """Whether a 40 ms audio pair belongs to the talking base.
+
+    A silent pair inside an open sentence keeps the base: the sender is still streaming that
+    sentence, and switching to the idle clip on one silent pair cuts the lips off the speech
+    and crossfades two unrelated poses.
+    """
+    if any(frame.userdata.get('_epoch', epoch) != epoch for frame in pair):
+        return False
+    if any(frame.type == 0 for frame in pair):
+        return True
+    return any(frame.userdata.get('_sentence') is not None
+               and frame.userdata.get('status') != 'end'
+               and not frame.userdata.get('_ends_sentence') for frame in pair)
+
+
 class BaseAvatar:
     def __init__(self, opt, avatar):
         self.opt = opt
@@ -430,10 +446,8 @@ class BaseAvatar:
                 
             audio_frames = [self.asr.output_queue.get() for _ in range(self.batch_size * 2)]
             epoch = self.epoch
-            is_all_silence = not any(
-                frame.type == 0 and frame.userdata.get('_epoch', epoch) == epoch
-                for frame in audio_frames
-            )
+            pairs = [audio_frames[i:i+2] for i in range(0, len(audio_frames), 2)]
+            is_all_silence = not any(talking(pair, epoch) for pair in pairs)
 
              # 检测状态变化
             current_speaking = not is_all_silence
@@ -441,14 +455,10 @@ class BaseAvatar:
             if not self.home_frames and current_speaking and not last_speaking and self.custom_index.get(1) is not None:
                 index = 0
 
-            pairs = [audio_frames[i:i+2] for i in range(0, len(audio_frames), 2)]
             selections = []
             for pair in pairs:
                 if self.home_frames:
-                    pair_speaking = (
-                        all(frame.userdata.get('_epoch', epoch) == epoch for frame in pair)
-                        and any(frame.type == 0 for frame in pair)
-                    )
+                    pair_speaking = talking(pair, epoch)
                     if pair_speaking and not last_pair_speaking:
                         index = self.home_frames[home]
                         home = (home + 1) % len(self.home_frames)
@@ -519,7 +529,7 @@ class BaseAvatar:
             
             epoch = self.epoch
             stale_audio = any(frame.userdata.get('_epoch', epoch) != epoch for frame in audio_frames)
-            has_speech = not stale_audio and any(frame.type == 0 for frame in audio_frames)
+            has_speech = talking(audio_frames, epoch)
             if has_speech != last_speaking:
                 logger.info(f"状态切换：{'说话' if last_speaking else '静音'} → {'说话' if has_speech else '静音'}")
             last_speaking = self.speaking = has_speech

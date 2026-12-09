@@ -26,6 +26,9 @@ from avatars.base_avatar import BaseAvatar,AudioFrameData
 
 
 class BaseASR:
+    # A sentence that stops mid-way (a dropped sender) must not freeze the renderer.
+    SENTENCE_STALL_TIMEOUT = 1.0
+
     def __init__(self, opt, parent:BaseAvatar = None):
         self.opt = opt
         self.parent = parent
@@ -43,18 +46,22 @@ class BaseASR:
         self.stride_right_size = opt.r
         #self.context_size = 10
         self.feat_queue = Queue(maxsize=2)
+        self.sentence_open = False
 
         #self.warm_up()
 
     def flush_talk(self):
         with self.queue.mutex:
             self.queue.queue.clear()
+        self.sentence_open = False
 
     def put_audio_frame(self,audio_chunk:NDArray[np.float32],datainfo:dict): #16khz 20ms pcm
+        self.sentence_open = bool(datainfo.get('_sentence')) and not (
+            datainfo.get('status') == 'end' or datainfo.get('_ends_sentence'))
         self.queue.put(AudioFrameData(data=audio_chunk,type=0,userdata=datainfo))
 
     #return frame:audio pcm; type: 0-normal speak, 1-silence; eventpoint:custom event sync with audio
-    def get_audio_frame(self)->AudioFrameData:        
+    def get_audio_frame(self)->AudioFrameData:
         try:
             if self.parent:
                 epoch = self.parent.epoch
@@ -62,8 +69,15 @@ class BaseASR:
                 if audiotype > 1:
                     frame = self.parent.get_custom_audio_stream(audiotype)
                     return AudioFrameData(data=frame, type=audiotype, userdata={'_epoch': epoch})
-            return self.queue.get(block=True, timeout=0.01)
+            if not self.sentence_open:
+                return self.queue.get_nowait()
+            # The renderer pulls a batch at a time, so it asks for frames that are still in
+            # flight. A frame typed silence drops the video to the idle clip mid-sentence and
+            # stretches the speech, so wait for the audio of an open sentence instead.
+            return self.queue.get(block=True, timeout=self.SENTENCE_STALL_TIMEOUT)
         except queue.Empty:
+            # No sentence in flight, or a sender that stopped mid-sentence: keep rendering.
+            self.sentence_open = False
             frame = np.zeros(self.chunk, dtype=np.float32)
             return AudioFrameData(data=frame, type=1, userdata={})
 
