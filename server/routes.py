@@ -301,6 +301,7 @@ async def sse_handler(request):
         }
     )
     await response.prepare(request)
+    await response.write(b": ok\n\n")  # proxies such as Cloudflare hold headers until the first body bytes
 
     import queue
     msgqueue = queue.Queue()
