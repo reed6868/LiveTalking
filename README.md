@@ -129,6 +129,8 @@ cd python && CMAKE_ARGS="-DCMAKE_CXX_FLAGS=-includectime" pip install .
 
 - For MuseTalk avatar generation, place the `stabilityai/sd-vae-ft-mse` weights in `models/sd-vae/` and run `pip install 'setuptools<81'` so `face_recognition_models` can import `pkg_resources`.
 - When all MuseTalk weights are local and Hugging Face is unreachable, set `HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1` before generating an avatar or running the server.
+- Build a MuseTalk avatar with `python -m avatars.musetalk.genavatar --file talk.mp4 --avatar_id <avatar_id> --version v15` and keep the defaults `bbox_shift 0`, `extra_margin 10`, `parsing_mode jaw`. The jaw mask is what stops the source video's own mouth from showing through the pasted face, so the talking base looks lip-synced even on frames the model renders as silence.
+- The idle clip for `--customvideo_config` audiotype 1 must be cut from the same take as `talk.mp4`, at the same framing, and stay at the home pose with the mouth closed. The crossfade blends an idle frame with a talking-base frame, so two different head poses become a double exposure for the length of `--transition_ms`.
 
 ### 2.2 启动服务
 
@@ -138,7 +140,7 @@ python app.py --transport webrtc --model wav2lip --avatar_id wav2lip256_avatar1
 
 For live commerce with MuseTalk on an RTX 4090, start with `--batch_size 8`. First audio waits for one batch of audio, which spans 320 ms for eight video frames. Inference at batch size 8 runs at about 2.5× real time. With PCM paced in real time over `WS /ws/audio` for 10 rounds per setting, median first-audio latency at handoff was 969 ms at batch size 16, 649 ms at 8, and 496 ms at 4.
 
-To rotate gestures, add `data/avatars/<avatar_id>/home_frames.json` with a nonempty, sorted list of distinct zero-based talking-base frame indices at the home pose, such as `[0,245,490,735,980]`. Each switch to speech, and each action clip exit, advances to the next entry and wraps at the end. With a custom idle clip and no file, speech starts at frame 0.
+To rotate gestures, add `data/avatars/<avatar_id>/home_frames.json` with a nonempty, sorted list of distinct zero-based talking-base frame indices at the home pose, such as `[0,245,490,735,980]`. Each switch to speech, and each action clip exit, advances to the next entry and wraps at the end. With a custom idle clip and no file, speech starts at frame 0. Pick frames where the host stands in the idle clip's pose: the crossfade blends the idle frame with the frame this file names, so a home frame at another pose ghosts.
 
 Try `--transition_ms 200` for a crossfade between idle, speech, and action clips. The default `0` cuts directly.
 
