@@ -105,7 +105,7 @@ Linux CUDA 环境搭建参考: <https://zhuanlan.zhihu.com/p/674972886>
 RTMP 推流由 [python_rtmpstream](https://github.com/lipku/python_rtmpstream) 完成。它是基于 FFmpeg 的 C++ 扩展，需要在**推流的机器上**从源码编译（产物链接本机 FFmpeg 的 so 版本，不可跨机器拷贝）：
 
 ```bash
-sudo apt install -y cmake g++ libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+sudo apt install -y cmake g++ python3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 git clone --recursive https://github.com/lipku/python_rtmpstream
 cd python_rtmpstream && git checkout 02b2ca0   # 已验证的提交
 cd python && CMAKE_ARGS="-DCMAKE_CXX_FLAGS=-includectime" pip install .

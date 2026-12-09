@@ -101,7 +101,7 @@ Linux CUDA environment setup: <https://zhuanlan.zhihu.com/p/674972886>
 RTMP output is provided by [python_rtmpstream](https://github.com/lipku/python_rtmpstream). It is a C++ FFmpeg extension, so it must be built from source **on the machine that streams** (it links the host's FFmpeg sonames and is not portable):
 
 ```bash
-sudo apt install -y cmake g++ libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
+sudo apt install -y cmake g++ python3-dev libavformat-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev
 git clone --recursive https://github.com/lipku/python_rtmpstream
 cd python_rtmpstream && git checkout 02b2ca0   # the commit this was verified with
 cd python && CMAKE_ARGS="-DCMAKE_CXX_FLAGS=-includectime" pip install .
